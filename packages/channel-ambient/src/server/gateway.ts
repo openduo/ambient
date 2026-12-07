@@ -190,13 +190,21 @@ export function createAmbientGateway(input: {
           phase: "tool",
           label: event.tool_name,
           input_summary: event.input_summary,
-          ...anchor
+          ...anchor,
+          tool: {
+            kind: "use",
+            id: event.tool_use_id,
+            name: event.tool_name,
+            ...(event.input_summary !== undefined ? { input: event.input_summary } : {})
+          }
         });
       else if (event.type === "tool_result")
+        // The result's summary stays here: the cerebellum must not speak the brain's findings.
         bridge.onTurnActivity({
           phase: "tool",
           label: `${event.tool_name ?? "tool"} ✓`,
-          ...anchor
+          ...anchor,
+          tool: { kind: "result", id: event.tool_use_id, failed: event.is_error }
         });
     }
   );

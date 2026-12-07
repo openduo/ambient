@@ -79,6 +79,62 @@ describe("kind prompt body", () => {
     expect(PROMPT).toContain("<ambient-camera>");
     expect(PROMPT).not.toContain("`labelled`");
   });
+
+  /** Written text is the reply, so silence is a Skip and nothing else is written. */
+  it("says that what the brain writes is its reply, and that there is no send command", () => {
+    const flat = PROMPT.replace(/\s+/g, " ");
+    expect(flat).toContain(
+      "Everything you write is your reply: it is said aloud where a loudspeaker is on, and shown on the screens. This channel has no `duoduo channel ambient send` command."
+    );
+    expect(flat).toContain(
+      "Text written before a Skip is taken back: it stops where it is and is not recorded."
+    );
+    expect(flat).not.toContain("Any text written before it is read aloud.");
+  });
+
+  /** The end of a request already answered must not bring the same answer again; anything new is answered. */
+  it("lets the brain stay silent only when an input finishes a request it already answered", () => {
+    const flat = PROMPT.replace(/\s+/g, " ");
+    expect(flat).toContain("Answer when the room needs to hear something from you.");
+    expect(flat).toContain(
+      "When this input only finishes a request you already answered (usually the end of a sentence whose first part came as the previous input), your last answer already covers everything in it, and no playback report says that answer was cut or never played, call Skip as your first action"
+    );
+    expect(flat).toContain(
+      "If the input adds anything new, such as a question, a detail or a correction, answer that."
+    );
+  });
+
+  /** A hush keeps every room quiet, not only rooms whose descriptor says so. */
+  it("keeps the brain quiet after a hush", () => {
+    expect(PROMPT.replace(/\s+/g, " ")).toContain(
+      "On `hush` with no new words from the person, call Skip as your first action and say nothing; keep what was left unsaid until they speak to you again."
+    );
+  });
+
+  /** Room talk that cut an answer is not answered, but the room still gets the unheard part. */
+  it("says the unheard part once after a barge_in by room talk, and never alone or under a Skip", () => {
+    const flat = PROMPT.replace(/\s+/g, " ");
+    expect(flat).toContain(
+      "On `barge_in` with no input after it, call Skip: words meant for you come as the next input, and the person may still be talking."
+    );
+    expect(flat).toContain(
+      "When it is room talk not meant for you, do not answer the talk, but say the unheard part once"
+    );
+    expect(flat).toContain("Do not call Skip in that turn: a Skip takes back what the turn wrote.");
+    expect(flat).toContain(
+      'The reminder\'s "end the turn with Skip and say nothing" is about the talk, not about your stopped answer.'
+    );
+    expect(flat).toContain(
+      "Do this once: when the stopped answer was itself such a resumption, or the unheard part adds nothing the room needs, call Skip as your first action."
+    );
+  });
+
+  /** Rows never said aloud are in the record file; the brain must not take them for what it said. */
+  it("says that unspoken rows in the record file were never said aloud", () => {
+    expect(PROMPT.replace(/\s+/g, " ")).toContain(
+      "In the record file, a row with `unspoken: true` was never said aloud in the room (shown on the screens only, or dropped before it played); `<ambient-room-context>` leaves such rows out."
+    );
+  });
 });
 
 describe("hard prohibitions", () => {

@@ -18,6 +18,8 @@ export type RoomContextRow = {
   kind?: string;
   text?: string;
   truncated?: boolean;
+  /** Never spoken in the room: not part of what was said. */
+  unspoken?: boolean;
   attachments?: AmbientAttachmentName[];
   voice_source?: AmbientVoiceSource;
 };
@@ -100,7 +102,8 @@ function span(fromMs: number, toMs: number): string {
 
 /**
  * Without an ingress watermark, use the latest non-human row so restart does not inline the whole
- * day by default.
+ * day by default. Rows never spoken (an answer shown on screens only, or dropped before it played)
+ * are not what was said in the room: they set the watermark but are left out.
  */
 function unseen(input: RoomContextInput): RoomContextRow[] {
   const rows = input.rows.filter(
@@ -115,6 +118,7 @@ function unseen(input: RoomContextInput): RoomContextRow[] {
       null
     );
   return rows.filter((row) => {
+    if (row.unspoken) return false;
     if (watermark === null) return true;
     const at = ms(row.at);
     return at === null || at > watermark;
@@ -252,6 +256,13 @@ export type PlaybackLine =
   | { kind: "skipped"; text: string; partial?: boolean };
 
 /**
+ * What a barge_in asks of the brain, for a room whose doctrine predates the block; the doctrine's
+ * playback item says the same.
+ */
+const BARGE_IN_LINE =
+  'With no input after this report, call Skip: words meant for you come as the next input, and the person may still be talking. When the input with this report is for you, answer it. When it is room talk not meant for you, do not answer the talk, but say the unheard part once, worded to be understood after the pause, so the room hears your whole answer. Do not call Skip in that turn: a Skip takes back what the turn wrote. The reminder\'s "end the turn with Skip and say nothing" is about the talk, not about your stopped answer. Do this once: when the stopped answer was itself such a resumption, or the unheard part adds nothing the room needs, call Skip as your first action.';
+
+/**
  * A playback report: the room did not hear what the brain wrote, and why. The kind doctrine
  * explains the block; a room whose doctrine predates it (`explain`) gets the explanation in the
  * block itself.
@@ -283,7 +294,8 @@ export function buildPlaybackBlock(input: {
           ? [
               "Some answers were not played: judge from the context whether they should still be said. Say what still matters now, or let them go. Never repeat what was heard."
             ]
-          : [])
+          : []),
+        ...(input.reason === "barge_in" ? [BARGE_IN_LINE] : [])
       ]
     : [];
   if (!lines.length && !explanation.length) return `${open}/>`;

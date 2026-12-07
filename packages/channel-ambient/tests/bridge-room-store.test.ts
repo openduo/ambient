@@ -153,6 +153,21 @@ describe("open.context carries the recent conversation, cooked and time-ordered"
     ]);
   });
 
+  /** The judge reads what was said in the room: a row never spoken is not. */
+  it("leaves out Duoduo's rows that were never spoken", async () => {
+    const s = makeBridgeStore(tempDir());
+    await s.appendImlog([
+      { at: iso(0), text: "明天天气怎么样", speaker: "V1", kind: "human" },
+      { at: iso(500), text: "没说出口", speaker: "多多", kind: "answer", unspoken: true },
+      { at: iso(1_000), text: "明天多云转晴", speaker: "多多", kind: "answer" }
+    ]);
+
+    expect(s.recentConversation(SILENCE, justAfter(1_000)).map((r) => r.text)).toEqual([
+      "明天天气怎么样",
+      "明天多云转晴"
+    ]);
+  });
+
   /** Row gaps locate the conversation start; the current clock determines whether it has ended. */
   it("ships nothing when the last conversation ended long ago", async () => {
     const s = makeBridgeStore(tempDir());

@@ -2304,6 +2304,173 @@ describe("the brain's state for the judge", () => {
     expect(minds(h).at(-1)).toEqual({ working: true, step: "Read ✓" });
   });
 
+  const use = (id: string, name: string, input?: string, anchor = "evt-m1") => ({
+    phase: "tool" as const,
+    label: name,
+    ...(input !== undefined ? { input_summary: input } : {}),
+    anchorEventId: anchor,
+    tool: { kind: "use" as const, id, name, ...(input !== undefined ? { input } : {}) }
+  });
+  const result = (id: string, name: string, failed = false, anchor = "evt-m1") => ({
+    phase: "tool" as const,
+    label: `${name} ✓`,
+    anchorEventId: anchor,
+    tool: { kind: "result" as const, id, failed }
+  });
+
+  it("lists the turn's tool calls in order and keeps a call's input once its result is back", async () => {
+    const h = opened();
+    await delivered(h, "m1");
+    h.rt.onTurnActivity(use("t1", "WebSearch", "TAIEX today"));
+    h.rt.onTurnActivity(use("t2", "WebSearch", "US index futures"));
+    h.rt.onTurnActivity(result("t1", "WebSearch"));
+    h.rt.onTurnActivity(use("t3", "Read"));
+    h.rt.onTurnActivity(result("t2", "WebSearch", true));
+    expect(minds(h)).toEqual([
+      { working: true },
+      {
+        working: true,
+        step: "WebSearch: TAIEX today",
+        steps: [{ tool: "WebSearch", input: "TAIEX today", state: "running" }]
+      },
+      {
+        working: true,
+        step: "WebSearch: US index futures",
+        steps: [
+          { tool: "WebSearch", input: "TAIEX today", state: "running" },
+          { tool: "WebSearch", input: "US index futures", state: "running" }
+        ]
+      },
+      {
+        working: true,
+        step: "WebSearch ✓",
+        steps: [
+          { tool: "WebSearch", input: "TAIEX today", state: "done" },
+          { tool: "WebSearch", input: "US index futures", state: "running" }
+        ]
+      },
+      {
+        working: true,
+        step: "Read",
+        steps: [
+          { tool: "WebSearch", input: "TAIEX today", state: "done" },
+          { tool: "WebSearch", input: "US index futures", state: "running" },
+          { tool: "Read", state: "running" }
+        ]
+      },
+      {
+        working: true,
+        step: "WebSearch ✓",
+        steps: [
+          { tool: "WebSearch", input: "TAIEX today", state: "done" },
+          { tool: "WebSearch", input: "US index futures", state: "failed" },
+          { tool: "Read", state: "running" }
+        ]
+      }
+    ]);
+  });
+
+  it("sends at most one frame per tool event and none for thinking", async () => {
+    const h = opened();
+    await delivered(h, "m1");
+    h.rt.onTurnActivity(use("t1", "Read", "notes.md"));
+    h.rt.onTurnActivity({ phase: "thinking", anchorEventId: "evt-m1" });
+    h.rt.onTurnActivity(result("t1", "Read"));
+    // A repeated result changes nothing, so nothing is sent.
+    h.rt.onTurnActivity(result("t1", "Read"));
+    expect(minds(h)).toHaveLength(3);
+  });
+
+  it("empties the list at the turn's terminal", async () => {
+    const h = opened();
+    await delivered(h, "m1");
+    h.rt.onTurnActivity(use("t1", "Read", "notes.md"));
+    h.rt.onBrainStreamEnd("evt-m1");
+    expect(minds(h).at(-1)).toEqual({ working: false });
+    h.rt.onTurnActivity(use("t2", "Grep", "todo", "evt-m1"));
+    expect(minds(h).at(-1)).toEqual({
+      working: true,
+      step: "Grep: todo",
+      steps: [{ tool: "Grep", input: "todo", state: "running" }]
+    });
+  });
+
+  it("starts a new list when activity names another turn's anchor", async () => {
+    const h = opened();
+    await delivered(h, "m1");
+    h.rt.onTurnActivity(use("t1", "Read", "notes.md"));
+    // The first turn's terminal never arrived; the next turn's first thought already resets.
+    h.rt.onTurnActivity({ phase: "thinking", anchorEventId: "evt-m2" });
+    expect(minds(h).at(-1)).toEqual({ working: true, step: "Read: notes.md" });
+    h.rt.onTurnActivity(use("t2", "Grep", "todo", "evt-m2"));
+    expect(minds(h).at(-1)).toEqual({
+      working: true,
+      step: "Grep: todo",
+      steps: [{ tool: "Grep", input: "todo", state: "running" }]
+    });
+    // A late result of the earlier turn's call adds nothing.
+    h.rt.onTurnActivity(result("t1", "Read", false, "evt-m2"));
+    expect(minds(h).at(-1)?.steps).toEqual([{ tool: "Grep", input: "todo", state: "running" }]);
+  });
+
+  it("keeps one turn's list across a second input, then starts the next turn's own", async () => {
+    const h = opened();
+    await delivered(h, "m1");
+    h.rt.onTurnActivity(use("t1", "WebSearch", "TAIEX today"));
+    await delivered(h, "m2");
+    h.rt.onTurnActivity(use("t2", "WebSearch", "US index futures"));
+    expect(minds(h).at(-1)?.steps).toEqual([
+      { tool: "WebSearch", input: "TAIEX today", state: "running" },
+      { tool: "WebSearch", input: "US index futures", state: "running" }
+    ]);
+    // The turn's record is its terminal: the list goes with it.
+    h.rt.onBrainOutput({ eventId: "o1", inReplyToEventId: "evt-m1", text: "first answer" });
+    expect(minds(h).at(-1)).toEqual({ working: false });
+    h.rt.onTurnActivity(use("t3", "Read", "notes.md", "evt-m2"));
+    expect(minds(h).at(-1)?.steps).toEqual([{ tool: "Read", input: "notes.md", state: "running" }]);
+  });
+
+  it("empties the list when the daemon link closes", async () => {
+    const h = opened();
+    await delivered(h, "m1");
+    h.rt.onTurnActivity(use("t1", "Read", "notes.md"));
+    h.rt.onDaemonDisconnected();
+    expect(minds(h).at(-1)).toEqual({ working: false });
+    // Activity on the same anchor after the link returns starts from an empty list.
+    h.rt.onTurnActivity(use("t2", "Grep", "todo"));
+    expect(minds(h).at(-1)?.steps).toEqual([{ tool: "Grep", input: "todo", state: "running" }]);
+  });
+
+  it("sends a frame when only a step's state changes", async () => {
+    const h = opened();
+    await delivered(h, "m1");
+    h.rt.onTurnActivity(use("t1", "Read", "a.md"));
+    h.rt.onTurnActivity(use("t2", "Read", "b.md"));
+    h.rt.onTurnActivity(result("t1", "Read"));
+    const before = minds(h).length;
+    // The same `step` string as before ("Read ✓"): only the second call's state differs.
+    h.rt.onTurnActivity(result("t2", "Read"));
+    expect(minds(h)).toHaveLength(before + 1);
+    expect(minds(h).at(-1)).toEqual({
+      working: true,
+      step: "Read ✓",
+      steps: [
+        { tool: "Read", input: "a.md", state: "done" },
+        { tool: "Read", input: "b.md", state: "done" }
+      ]
+    });
+  });
+
+  it("carries the steps on open", async () => {
+    const h = makeRuntime();
+    await delivered(h, "m1");
+    h.rt.onTurnActivity(use("t1", "Read", "notes.md"));
+    h.rt.openCerebellum({ room: "office", edge: "web" });
+    expect(h.cereFrames.find((f) => f.ev === "open")).toMatchObject({
+      mind: { working: true, steps: [{ tool: "Read", input: "notes.md", state: "running" }] }
+    });
+  });
+
   it("turns working on activity for an anchor while idle, and idle at its terminal", () => {
     const h = opened();
     h.rt.onTurnActivity({ phase: "thinking", anchorEventId: "evt-queued" });
@@ -3886,5 +4053,72 @@ describe("playback reports: order, text and hand-off", () => {
     held[0]!();
     await delivered(h, "u2");
     expect(h.rt.state().working).toBe(true);
+  });
+});
+
+describe("turn end log", () => {
+  /**
+   * An input the daemon holds for the next turn is counted in the running one; the later terminal
+   * under that input's own anchor says `again`.
+   */
+  it("logs each terminal with ids, flags and lengths, never the words", async () => {
+    const logs: Array<[string, Record<string, unknown> | undefined]> = [];
+    const h = makeRuntime({ onLog: (message, detail) => logs.push([message, detail]) });
+    h.rt.dispatch({ t: "action_ingress", uttId: "u1", text: "q" });
+    await delivered(h, "u1");
+    h.rt.deliverMessage({ id: "m1", text: "q", at: "2026-10-11T00:00:00.000Z" });
+    await delivered(h, "m1");
+    h.rt.onBrainOutput({ eventId: "o1", inReplyToEventId: "evt-u1", text: "秘密的话" });
+    h.rt.onBrainStreamEnd("evt-m1", "skipped");
+    const ends = logs.filter(([m]) => m === "brain turn end").map(([, d]) => d);
+    expect(ends).toEqual([
+      {
+        input: "u1",
+        message: false,
+        covered: ["u1", "m1"],
+        again: false,
+        end: "record",
+        textLen: 4
+      },
+      { input: "m1", message: true, covered: ["m1"], again: true, end: "skipped", textLen: 0 }
+    ]);
+    expect(JSON.stringify(logs)).not.toContain("秘密");
+  });
+});
+
+describe("the daemon's record of a failed turn", () => {
+  /** A fault notice is shown and pushed, never spoken, as on the build before this one. */
+  it("is shown and recorded unspoken, and nothing is said aloud", async () => {
+    const h = makeRuntime();
+    h.rt.dispatch({ t: "action_ingress", uttId: "u1", text: "q1" });
+    await delivered(h, "u1");
+    const text = "[duoduo:drain-error] agent turn failed at query.";
+    h.rt.onBrainOutput({ eventId: "o1", inReplyToEventId: "evt-u1", text });
+    expect(h.broadcasts.filter((f) => f.type === "answer_final")).toEqual([
+      expect.objectContaining({ text: "agent turn failed at query.", message_ids: [] })
+    ]);
+    await vi.waitFor(() =>
+      expect(h.imlog.filter((r) => r.kind === "answer")).toEqual([
+        expect.objectContaining({ text, unspoken: true })
+      ])
+    );
+    expect(h.cereFrames.filter((f) => f.ev === "speak" || f.ev === "speak_text")).toEqual([]);
+    expect(h.rt.state().state).not.toBe("SPEAKING");
+  });
+
+  /** What streamed before the failure is its own speech; the notice does not join it. */
+  it("ends a stream the failed turn had started without speaking the notice", async () => {
+    const h = makeRuntime();
+    h.rt.dispatch({ t: "action_ingress", uttId: "u1", text: "q1" });
+    await delivered(h, "u1");
+    h.rt.onBrainStream({ chunk: "好的，", inReplyToEventId: "evt-u1" });
+    const text = "[duoduo:drain-error] agent turn failed at query.";
+    h.rt.onBrainOutput({ eventId: "o1", inReplyToEventId: "evt-u1", text });
+    const spoken = h.cereFrames
+      .filter((f) => f.ev === "speak_text")
+      .map((f) => (f as { t: string }).t)
+      .join("");
+    expect(spoken).toBe("好的，");
+    expect(h.cereFrames.some((f) => f.ev === "speak_end")).toBe(true);
   });
 });

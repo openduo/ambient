@@ -58,7 +58,7 @@ import { buildCameraBlock } from "./room-context";
 import type { SightCache } from "./sight-cache";
 import { requestSynthesis, type SynthesisRequest, type SynthesisStream } from "./synth-client";
 import { EdgeHub, type EdgeConn } from "./edge-hub";
-import { BridgeRuntime, type BrainOutputRef, type Scheduler } from "./runtime";
+import { BridgeRuntime, type BrainOutputRef, type Scheduler, type TurnActivity } from "./runtime";
 import { ingressPictureOf } from "./translate";
 import type { BridgeRoomStore } from "./room-store";
 import type { BridgeTuning } from "./tuning";
@@ -229,13 +229,8 @@ export type AmbientBridge = {
   onBrainStream(input: { chunk: string; isSidechain?: boolean; inReplyToEventId?: string }): void;
   /** `anchorEventId` names the inbound event the ended turn answered; legacy kernels omit it. */
   onBrainStreamEnd(reason: string, anchorEventId?: string): void;
-  /** UI-only thinking or tool activity; never a state-machine event. */
-  onTurnActivity(input: {
-    phase: "thinking" | "tool";
-    label?: string;
-    input_summary?: string;
-    anchorEventId?: string;
-  }): void;
+  /** Thinking or tool activity, for the page and the cerebellum; never a state-machine event. */
+  onTurnActivity(input: TurnActivity): void;
   /** Report a daemon reconnect, not a cerebellum reconnect. */
   onDaemonConnected(): void;
   /** The daemon link closed; inputs waiting on it are no longer being worked on. */
@@ -1401,12 +1396,7 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
       return { mic: runtime.state().micOn };
     },
 
-    onTurnActivity(input: {
-      phase: "thinking" | "tool";
-      label?: string;
-      input_summary?: string;
-      anchorEventId?: string;
-    }): void {
+    onTurnActivity(input: TurnActivity): void {
       runtime.onTurnActivity(input);
     },
 

@@ -98,7 +98,12 @@ type BridgeLog = {
   streamed: string[];
   streamEnded: number;
   injected: string[];
-  turnActivity: Array<{ phase: string; label?: string; anchorEventId?: string }>;
+  turnActivity: Array<{
+    phase: string;
+    label?: string;
+    anchorEventId?: string;
+    tool?: Record<string, unknown>;
+  }>;
   daemonConnects: number;
   daemonDisconnects: number;
   files: Array<{ name: string; mime: string; sha256?: string }>;
@@ -413,13 +418,34 @@ describe("the four handlers dispatch by session_key rather than always hitting t
     lanes.execution?.(room.sessionKey, {
       type: "tool_result",
       tool_use_id: "t1",
-      tool_name: "WebSearch"
+      tool_name: "WebSearch",
+      is_error: false,
+      summary: "result text"
     });
     expect(logs.get("office")?.turnActivity).toEqual([
       { phase: "thinking" },
-      { phase: "tool", label: "WebSearch", input_summary: undefined },
-      { phase: "tool", label: "WebSearch ✓" }
+      {
+        phase: "tool",
+        label: "WebSearch",
+        input_summary: undefined,
+        tool: { kind: "use", id: "t1", name: "WebSearch" }
+      },
+      { phase: "tool", label: "WebSearch ✓", tool: { kind: "result", id: "t1", failed: false } }
     ]);
+  });
+
+  it("pairs a result to its call by tool_use_id, marks an error failed, and drops the result text", () => {
+    const { gateway, logs, lanes } = makeGateway(["office"]);
+    lanes.execution?.(gateway.rooms[0]!.sessionKey, {
+      type: "tool_result",
+      tool_use_id: "t9",
+      tool_name: "Bash",
+      is_error: true,
+      summary: "secret finding"
+    });
+    const activity = logs.get("office")?.turnActivity ?? [];
+    expect(activity.at(-1)?.tool).toEqual({ kind: "result", id: "t9", failed: true });
+    expect(JSON.stringify(activity)).not.toContain("secret finding");
   });
 
   it("passes the execution anchor so the turn's messages can be named", () => {
@@ -575,6 +601,11 @@ it("forwards the tool input description without replacing it with the tool ident
     input_summary: "Read the uploaded floor plan"
   });
   expect(logs.get("office")?.turnActivity).toEqual([
-    { phase: "tool", label: "Read", input_summary: "Read the uploaded floor plan" }
+    {
+      phase: "tool",
+      label: "Read",
+      input_summary: "Read the uploaded floor plan",
+      tool: { kind: "use", id: "t1", name: "Read", input: "Read the uploaded floor plan" }
+    }
   ]);
 });

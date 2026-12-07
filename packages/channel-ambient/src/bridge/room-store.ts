@@ -190,6 +190,8 @@ export function createBridgeRoomStore(input: {
         // Files Duoduo sent are a row with no text; the judge reads speech, not those rows.
         const typedFiles = row.kind === "typed" && Boolean(row.attachments?.length);
         if (!row.text?.trim() && !row.truncated && !typedFiles) continue;
+        // Never spoken in the room (shown on screens only): not what was said.
+        if (row.unspoken) continue;
         out.push({
           at,
           text: row.text,

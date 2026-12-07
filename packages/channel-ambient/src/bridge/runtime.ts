@@ -17,6 +17,7 @@ import {
 import type {
   AmbientImlogEntry,
   AmbientMind,
+  AmbientStep,
   AmbientAttachment,
   AmbientAttachmentName,
   AmbientEdgeState,
@@ -62,6 +63,27 @@ import {
   type RuntimeCereFrame,
   type RuntimeEdgeFrame
 } from "./translate";
+
+/**
+ * A daemon tool event. A result names its call by the daemon's `tool_use_id`, so the pairing does
+ * not depend on event order.
+ */
+export type ToolEvent =
+  | { kind: "use"; id: string; name: string; input?: string }
+  | { kind: "result"; id: string; failed: boolean };
+
+/**
+ * Thinking or tool activity of the brain. `label` and `input_summary` are what the page shows;
+ * `tool` is the event the current turn's step list is built from. `anchorEventId` is the inbound
+ * event the working turn answers.
+ */
+export type TurnActivity = {
+  phase: "thinking" | "tool";
+  label?: string;
+  input_summary?: string;
+  anchorEventId?: string;
+  tool?: ToolEvent;
+};
 
 export type CerebellumLink = {
   send(frame: CereUplinkFrame): void;
@@ -296,6 +318,9 @@ type PendingCancel = {
   item?: { line: Extract<ReportItem, { kind: "interrupted" }>; settle: () => void };
 };
 
+/** How the daemon's record of a failed turn begins (duoduo runner, `emitDrainErrorToOutboxAndSpine`). */
+const DRAIN_ERROR_PREFIX = "[duoduo:drain-error]";
+
 /** One sentence end of a speech (`speak_mark`). */
 type SentenceMark = { audioMs: number; textEnd: number };
 
@@ -429,8 +454,14 @@ export class BridgeRuntime {
    * last terminal. With the open inputs it decides whether the brain is working.
    */
   private active = false;
-  /** The latest tool call while working: its name and input summary. */
+  /** The latest tool event while working, as `mind.step` carries it for older cerebellums. */
   private step: string | undefined = undefined;
+  /**
+   * The current turn's tool calls in call order, keyed by `tool_use_id`. A terminal empties it; so
+   * does activity naming another anchor than the one the list was built under.
+   */
+  private readonly steps = new Map<string, AmbientStep>();
+  private stepsAnchor: string | undefined = undefined;
   /** The brain state last computed; a `mind` frame goes out only when it changes. */
   private mind: AmbientMind = { working: false };
   /**
@@ -589,8 +620,16 @@ export class BridgeRuntime {
    */
   private syncMind(): void {
     const working = this.openInputs.length > 0 || this.active;
-    const next: AmbientMind = working && this.step ? { working, step: this.step } : { working };
-    if (next.working === this.mind.working && next.step === this.mind.step) return;
+    const next: AmbientMind = { working };
+    if (working && this.step) next.step = this.step;
+    if (working && this.steps.size) next.steps = [...this.steps.values()].map((s) => ({ ...s }));
+    if (
+      next.working === this.mind.working &&
+      next.step === this.mind.step &&
+      sameSteps(next.steps, this.mind.steps)
+    ) {
+      return;
+    }
     const changed = next.working !== this.mind.working;
     this.mind = next;
     if (this.openSent && this.deps.cerebellum.connected()) {
@@ -603,10 +642,35 @@ export class BridgeRuntime {
     else this.dispatch(event);
   }
 
+  /**
+   * Build the current turn's step list. Activity under another anchor is another turn, even when
+   * its predecessor's terminal never arrived. A result keeps its call's input summary; a result
+   * whose call this list never saw (one of an earlier turn) adds nothing.
+   */
+  private noteToolEvent(anchor: string | undefined, tool: ToolEvent | undefined): void {
+    if (anchor !== undefined) {
+      if (this.stepsAnchor !== undefined && anchor !== this.stepsAnchor) this.steps.clear();
+      this.stepsAnchor = anchor;
+    }
+    if (!tool) return;
+    if (tool.kind === "use") {
+      this.steps.set(tool.id, {
+        tool: tool.name,
+        ...(tool.input !== undefined ? { input: tool.input } : {}),
+        state: "running"
+      });
+      return;
+    }
+    const step = this.steps.get(tool.id);
+    if (step) step.state = tool.failed ? "failed" : "done";
+  }
+
   /** A terminal ends the brain's activity; the inputs it covered closed with its turn. */
   private noteTerminal(): void {
     this.active = false;
     this.step = undefined;
+    this.steps.clear();
+    this.stepsAnchor = undefined;
     this.syncMind();
   }
 
@@ -993,12 +1057,7 @@ export class BridgeRuntime {
    * Reports turn activity to the UI without changing the audio state machine. `anchorEventId` is
    * the inbound event the working turn answers; it resolves the turn's messages.
    */
-  onTurnActivity(input: {
-    phase: "thinking" | "tool";
-    label?: string;
-    input_summary?: string;
-    anchorEventId?: string;
-  }): void {
+  onTurnActivity(input: TurnActivity): void {
     // Tool and thinking pauses commit the current text run without deriving a boundary from text.
     this.flushSpeak();
     this.active = true;
@@ -1006,6 +1065,7 @@ export class BridgeRuntime {
     if (input.phase === "tool" && input.label) {
       this.step = input.input_summary ? `${input.label}: ${input.input_summary}` : input.label;
     }
+    this.noteToolEvent(input.anchorEventId, input.tool);
     this.syncMind();
     /**
      * The daemon emits one thinking event per thought chunk, several a second. The page needs only
@@ -1258,12 +1318,15 @@ export class BridgeRuntime {
       this.openAnswer(attachmentKey);
       this.addAnswerKey(turn, attachmentKey);
     }
-    if (input.text) {
+    if (input.text?.trimStart().startsWith(DRAIN_ERROR_PREFIX)) {
+      this.showFailedTurn({ ...input, text: input.text }, uttId, turn);
+    } else if (input.text) {
       this.routeBrainOutput({ ...input, text: input.text }, uttId, turn);
     } else {
       // A record with no text still ends its turn's thinking stretch.
       this.thinkingSentAt = null;
     }
+    this.logTurnEnd(input.inReplyToEventId ?? null, turn, "record", input.text?.length ?? 0);
     const ref: BrainOutputRef = { uttId, messageIds: [...turn.messageIds], attachmentKey };
     this.releaseIfDone(turn);
     this.noteTerminal();
@@ -1425,6 +1488,7 @@ export class BridgeRuntime {
       (!anchorEventId ||
         live.replyTo === anchorEventId ||
         (anchorUtt !== null && live.uttId === anchorUtt));
+    if (turn) this.logTurnEnd(anchorEventId ?? null, turn, reason ?? "unknown", 0);
     // Only a stream with no outbox record is withdrawn; a record already sent stands.
     if (reason === "skipped" && live && ownLive && (!live.ended || live.recordOnFinal)) {
       this.withdrawLive(live, turn);
@@ -1432,6 +1496,16 @@ export class BridgeRuntime {
       this.noteTerminal();
       return;
     }
+    this.endLive(live, !!ownLive, turn);
+    if (turn) this.releaseIfDone(turn);
+    this.noteTerminal();
+  }
+
+  /**
+   * The stream ends with no record of its own text: what was streamed is its text. A stream of
+   * another turn is only closed.
+   */
+  private endLive(live: LiveSpeak | null, ownLive: boolean, turn: Turn | null): void {
     if (live && !live.ended) {
       this.flushLive();
       live.ended = true;
@@ -1448,8 +1522,60 @@ export class BridgeRuntime {
         this.tryWriteCut(cut);
       }
     }
-    if (turn) this.releaseIfDone(turn);
-    this.noteTerminal();
+  }
+
+  /**
+   * The daemon's record of a failed turn (`[duoduo:drain-error] ...`, written under the failing
+   * turn's anchor) is a fault notice, not an answer: it is shown and pushed, never spoken. What the
+   * turn streamed before it failed ends as a stream with no record.
+   */
+  private showFailedTurn(
+    input: { eventId: string; inReplyToEventId?: string; text: string },
+    uttId: string | null,
+    turn: Turn
+  ): void {
+    this.thinkingSentAt = null;
+    const live = this.live;
+    const anchorUtt = this.uttOf(input.inReplyToEventId);
+    const ownLive =
+      live !== null &&
+      (!input.inReplyToEventId ||
+        live.replyTo === input.inReplyToEventId ||
+        (anchorUtt !== null && live.uttId === anchorUtt));
+    this.endLive(live, ownLive, turn);
+    const key = `text:${input.eventId}`;
+    this.openAnswer(key);
+    this.addAnswerKey(turn, key);
+    this.deps.edge.broadcast({
+      type: "answer_final",
+      message_ids: [...turn.messageIds],
+      text: stripSpeechMarkup(input.text),
+      speech_id: this.mintSpeechId(uttId ?? input.eventId)
+    });
+    this.writeAnswerRow(key, uttId, { text: input.text, unspoken: true });
+  }
+
+  /**
+   * One line per terminal. `input`, `message`: the anchor's own input. `covered`: the inputs the
+   * turn covers. `again`: another turn's terminal already covered that input, so the daemon kept it
+   * for this turn while the earlier one counted it. `end`: `record` for an outbox record, else the
+   * daemon's end reason. Ids, flags and lengths only; never the words.
+   */
+  private logTurnEnd(anchor: string | null, turn: Turn, end: string, textLen: number): void {
+    const own = anchor ? this.inputOfEvent.get(anchor) : undefined;
+    const again =
+      !!own &&
+      [...this.coverageOf].some(
+        ([other, covered]) => other !== anchor && covered.some((input) => input.id === own.id)
+      );
+    this.deps.onLog?.("brain turn end", {
+      input: own?.id ?? null,
+      message: own?.message ?? null,
+      covered: turn.covered.map((input) => input.id),
+      again,
+      end,
+      textLen
+    });
   }
 
   /**
@@ -2375,4 +2501,12 @@ export class BridgeRuntime {
         break;
     }
   }
+}
+
+function sameSteps(a: AmbientStep[] | undefined, b: AmbientStep[] | undefined): boolean {
+  if (!a || !b) return a === b;
+  return (
+    a.length === b.length &&
+    a.every((s, i) => s.tool === b[i]!.tool && s.input === b[i]!.input && s.state === b[i]!.state)
+  );
 }

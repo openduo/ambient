@@ -897,13 +897,28 @@ export type CereOpenFrame = {
   mind?: AmbientMind;
 };
 
+/** A tool call's progress: `running` until its result arrives, then `done` or `failed`. */
+export type AmbientStepState = "running" | "done" | "failed";
+
+/** One tool call of the brain's current turn: the tool's name and the daemon's input summary. */
+export type AmbientStep = { tool: string; input?: string; state: AmbientStepState };
+// A writer sends only these shapes; a reader passes what it receives through `knownSteps`.
+
 /**
  * What the brain is doing, for the judge. `working` while an input handed to the brain has no
- * answer yet or the brain showed activity since its last turn ended. `step` names the latest tool
- * call while working. No task text and no time travel on it: the cerebellum stamps its own clock
- * when `working` turns true.
+ * answer yet or the brain showed activity since its last turn ended.
+ *
+ * `steps` lists the tool calls of the current turn in call order, each with its state; a result
+ * keeps its call's input summary. The list starts empty with each turn and has no length bound
+ * beyond the turn's own calls. `step` is the older single-string form, kept for cerebellum builds
+ * that predate `steps`: the latest tool event as `name: input` on a call and `name ✓` on a result.
+ * Both appear only while working.
+ *
+ * Content rule: tool names and input summaries of the current turn; never result text, thinking
+ * text or answer text. No time travel on it either: the cerebellum stamps its own clock when
+ * `working` turns true.
  */
-export type AmbientMind = { working: boolean; step?: string };
+export type AmbientMind = { working: boolean; step?: string; steps?: AmbientStep[] };
 
 /** The brain's state changed. Sent only on a change; `open` carries the current value. */
 export type CereMindFrame = { ev: "mind" } & AmbientMind;
@@ -1535,13 +1550,36 @@ export function isCereUplinkFrame(value: unknown): value is CereUplinkFrame {
   }
 }
 
-/** A step belongs to a working brain; an idle one has none. */
+/**
+ * Steps belong to a working brain; an idle one has none. Their elements are not checked here: a
+ * step this reader does not know (a newer state, a changed shape) must not cost the frame its
+ * `working`. Readers keep the steps `knownSteps` accepts.
+ */
 function isMind(value: unknown): boolean {
   return (
     isRecord(value) &&
     typeof value.working === "boolean" &&
     isOptionalString(value.step) &&
-    (value.working || value.step === undefined)
+    (value.steps === undefined || Array.isArray(value.steps)) &&
+    (value.working || (value.step === undefined && value.steps === undefined))
+  );
+}
+
+/**
+ * The steps of a validated `mind` that this reader understands, in order. An unknown step is
+ * dropped, not read as running: a state added later may be a finished one, and reading it as
+ * running would claim work goes on that has ended; dropping only shows fewer steps.
+ */
+export function knownSteps(steps: readonly unknown[] | undefined): AmbientStep[] | undefined {
+  return steps?.filter((step): step is AmbientStep => isStep(step));
+}
+
+function isStep(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.tool === "string" &&
+    isOptionalString(value.input) &&
+    (value.state === "running" || value.state === "done" || value.state === "failed")
   );
 }
 

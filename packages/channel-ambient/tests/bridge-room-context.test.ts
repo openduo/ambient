@@ -57,6 +57,23 @@ describe("<ambient-playback>", () => {
       "Some answers were not played: judge from the context whether they should still be said."
     );
   });
+
+  /** The doctrine's barge_in rule, for a room whose doctrine predates the block. */
+  it("tells the brain to say the unheard part once after room talk, only on barge_in", () => {
+    const line =
+      "When it is room talk not meant for you, do not answer the talk, but say the unheard part once, worded to be understood after the pause, so the room hears your whole answer.";
+    const block = (reason: string, explain: boolean) =>
+      buildPlaybackBlock({ reason, lines: [{ kind: "skipped", text: "x" }], explain });
+    expect(block("barge_in", true)).toContain(line);
+    expect(block("barge_in", true)).toContain(
+      "With no input after this report, call Skip: words meant for you come as the next input, and the person may still be talking."
+    );
+    expect(block("barge_in", true)).toContain(
+      "Do not call Skip in that turn: a Skip takes back what the turn wrote."
+    );
+    expect(block("hush", true)).not.toContain(line);
+    expect(block("barge_in", false)).not.toContain(line);
+  });
 });
 
 /** An agent that wakes on ~2% of rows needs the cooked unseen rows, not only a file pointer. */
@@ -78,6 +95,22 @@ describe("<ambient-room-context>", () => {
     expect(block).toBe(
       `<ambient-room-context file="${FILE}" raw="${RAW}" rows="0" order="chronological"/>`
     );
+  });
+
+  it("leaves out rows never spoken in the room, while they still set the watermark", () => {
+    const block = buildRoomContext({
+      file: FILE,
+      raw: RAW,
+      rows: [
+        row(1, "V1", "那个 PR 我还没看完"),
+        { at: at(2), speaker: "多多", kind: "answer", text: "没说出口", unspoken: true },
+        row(3, "V7", "改 tokenizer 那个吗")
+      ],
+      since: null
+    });
+    expect(block).not.toContain("没说出口");
+    expect(block).not.toContain("那个 PR");
+    expect(block).toContain("改 tokenizer 那个吗");
   });
 
   it("inlines a small delta so the brain reads what it missed, and nothing else", () => {

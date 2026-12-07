@@ -289,7 +289,22 @@ list, in place of the old `<tts_skipped/>` / `<tts_interrupted/>` item:
   may come with no input after it: then nobody asked anything new, and you may call Skip. When it
   lists answers that were not played, judge from the context whether they should still be said:
   say what still matters now, or let them go. Never repeat what was heard.
+  On `hush` with no new words from the person, call Skip as your first action and say nothing;
+  keep what was left unsaid until they speak to you again.
+  On `barge_in` with no input after it, call Skip: words meant for you come as the next input, and
+  the person may still be talking. When the input with the report is for you, answer it. When it is
+  room talk not meant for you, do not answer the talk, but say the unheard part once, worded to be
+  understood after the pause, so the room hears your whole answer. Do not call Skip in that turn: a
+  Skip takes back what the turn wrote. The reminder's "end the turn with Skip and say nothing" is
+  about the talk, not about your stopped answer. Do this once: when the stopped answer was itself
+  such a resumption, or the unheard part adds nothing the room needs, call Skip as your first action.
 ```
+
+Copy also, from the shipped file: the two paragraphs that start "Everything you write is your
+reply" and "Answer when the room needs to hear something from you", right after the line on the
+reply language; the `<ambient-reminder>` item's sentence "Text written before a Skip is taken
+back …" in place of "Any text written before it is read aloud."; and the sentence on
+`unspoken: true` rows at the end of the paragraph that starts "The input of this turn".
 
 As long as neither the kind prompt nor the room's descriptor body names `<ambient-playback>`, each
 report carries this explanation inside the block, so an old install still reads it correctly. The

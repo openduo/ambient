@@ -6,7 +6,8 @@ import {
   decodeVoiceNoteBody,
   encodeVoiceNoteBody,
   isCereDownlinkFrame,
-  isCereUplinkFrame
+  isCereUplinkFrame,
+  knownSteps
 } from "../src/index";
 
 const p = (...bytes: number[]) => new Uint8Array(bytes);
@@ -126,5 +127,42 @@ describe("the brain's state", () => {
     const open = { ev: "open", room: "r", edge: "web", protocol: 2 };
     expect(isCereUplinkFrame({ ...open, mind: { working: true } })).toBe(true);
     expect(isCereUplinkFrame({ ...open, mind: { step: "x" } })).toBe(false);
+  });
+
+  it("accepts the current turn's steps beside the older single step, or without it", () => {
+    const steps = [
+      { tool: "WebSearch", input: "TAIEX today", state: "done" },
+      { tool: "WebSearch", input: "US index futures", state: "failed" },
+      { tool: "Read", state: "running" }
+    ];
+    expect(isCereUplinkFrame({ ev: "mind", working: true, step: "Read", steps })).toBe(true);
+    expect(isCereUplinkFrame({ ev: "mind", working: true, steps })).toBe(true);
+    expect(isCereUplinkFrame({ ev: "mind", working: true, steps: [] })).toBe(true);
+    const open = { ev: "open", room: "r", edge: "web", protocol: 4 };
+    expect(isCereUplinkFrame({ ...open, mind: { working: true, steps } })).toBe(true);
+  });
+
+  it("refuses steps that are not a list and steps on an idle brain", () => {
+    const mind = (steps: unknown, working = true) => ({ ev: "mind", working, steps });
+    expect(isCereUplinkFrame(mind([{ tool: "Read", state: "running" }], false))).toBe(false);
+    expect(isCereUplinkFrame(mind([], false))).toBe(false);
+    expect(isCereUplinkFrame(mind({ tool: "Read", state: "done" }))).toBe(false);
+  });
+
+  it("keeps the frame when a step is unknown; the reader drops only that step", () => {
+    const steps = [
+      { tool: "WebSearch", input: "q", state: "done" },
+      { tool: "Read", state: "ok" },
+      { state: "done" },
+      { tool: "Read", input: 3, state: "done" },
+      "x",
+      { tool: "Read", state: "running" }
+    ];
+    expect(isCereUplinkFrame({ ev: "mind", working: true, steps })).toBe(true);
+    expect(knownSteps(steps)).toEqual([
+      { tool: "WebSearch", input: "q", state: "done" },
+      { tool: "Read", state: "running" }
+    ]);
+    expect(knownSteps(undefined)).toBeUndefined();
   });
 });
