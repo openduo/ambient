@@ -1,0 +1,285 @@
+[
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "conn": "dev"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "ready",
+      "api": 2,
+      "seq": "number",
+      "turn": null,
+      "messages": []
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "audio_params",
+      "rate": 16000,
+      "frame_ms": 120
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "open",
+      "room": "office",
+      "edge": "device",
+      "protocol": 4,
+      "context": [],
+      "mind": {
+        "working": false
+      }
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "knowledge"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "stream_reset"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "role": "master",
+      "state": "listening"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "stop_audio",
+      "reason": "barge_in"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "turn",
+      "phase": "received",
+      "message_ids": [],
+      "text": "What is on the list today?"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "mind",
+      "working": true
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "state": "thinking"
+    }
+  },
+  {
+    "to": "brain",
+    "text": "<ambient-room-context file=\"<dir>/imlog-<date>.jsonl\" raw=\"<dir>/transcript-<date>.jsonl\" rows=\"0\" order=\"chronological\"/>\n\naddressed to the terminal\n\nWhat is on the list today?",
+    "key": ""
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "turn",
+      "phase": "speaking",
+      "message_ids": [],
+      "text": "Two things: "
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "speech",
+      "speech_id": "c-u1.1"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "duoduo_said",
+      "speech_id": "c-u1.1",
+      "text": "Two things: ",
+      "kind": "answer"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "speak",
+      "speech_id": "c-u1.1",
+      "utt_id": "u1"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "speak_text",
+      "speech_id": "c-u1.1",
+      "t": "Two things: "
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "state": "speaking"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "speak_text",
+      "speech_id": "c-u1.1",
+      "t": "the report and the call."
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "duoduo_said",
+      "speech_id": "c-u1.1",
+      "text": "the report and the call.",
+      "kind": "answer"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "knowledge"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "answer_final",
+      "message_ids": [],
+      "text": "Two things: the report and the call.",
+      "speech_id": "c-u1.1"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "speak_end",
+      "speech_id": "c-u1.1"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "mind",
+      "working": false
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "audio": 1
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "audio": 1
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "playback",
+      "speech_id": "c-u1.1",
+      "played_ms": 40,
+      "state": "done"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "turn",
+      "phase": "done",
+      "message_ids": []
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "state": "listening"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "played",
+      "speech_id": "c-u1.1",
+      "ms": 40
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "row",
+      "seq": "number",
+      "row": {
+        "at": "<time>",
+        "speaker": "多多",
+        "kind": "answer",
+        "text": "Two things: the report and the call.",
+        "utt_id": "u1",
+        "message_ids": [],
+        "seq": "number"
+      }
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "turn",
+      "phase": "idle",
+      "message_ids": []
+    }
+  },
+  {
+    "to": "row",
+    "row": {
+      "at": "<time>",
+      "speaker": "多多",
+      "kind": "answer",
+      "text": "Two things: the report and the call.",
+      "utt_id": "u1",
+      "seq": "number",
+      "message_ids": []
+    }
+  }
+]

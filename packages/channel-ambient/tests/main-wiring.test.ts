@@ -243,6 +243,14 @@ describe("main's bridge for each room", () => {
     }
   });
 
+  it("passes the mouth switch to the bridge only for a room that says it", async () => {
+    await startMain(ENV);
+    state.seams!.makeBridge({ ...ROOM, mouth: "cerebellum" });
+    expect(state.bridgeDeps.at(-1)).toMatchObject({ mouth: "cerebellum" });
+    state.seams!.makeBridge(ROOM);
+    expect(state.bridgeDeps.at(-1)).not.toHaveProperty("mouth");
+  });
+
   it("keeps the default cerebellum for a room that does not say none", async () => {
     await startMain(ENV);
     state.seams!.makeBridge(ROOM);

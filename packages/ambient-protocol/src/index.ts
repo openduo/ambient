@@ -895,6 +895,12 @@ export type CereOpenFrame = {
   context?: AmbientTranscriptLine[];
   /** The brain's current state, so a reconnect needs no separate `mind` frame. */
   mind?: AmbientMind;
+  /**
+   * Mouth mode is asked for: sent only for a room whose descriptor says `mouth: cerebellum`. The
+   * connection is in mouth mode once the cerebellum answers with `mouth_ready`; without that
+   * answer both sides behave as before.
+   */
+  mouth?: 1;
 };
 
 /** A tool call's progress: `running` until its result arrives, then `done` or `failed`. */
@@ -1002,6 +1008,27 @@ export type CereVoiceMessageFrame = {
   source?: AmbientVoiceSource;
 };
 
+/**
+ * Mouth mode only: the brain ended its turn with a Skip after writing this speech's text. Queued, it
+ * is withdrawn; released, the cerebellum cuts it.
+ */
+export type CereWithdrawFrame = { ev: "withdraw"; speech_id: string };
+
+/** Mouth mode only: a person hushed the terminal on a device, which already stopped its audio. */
+export type CereHushFrame = { ev: "hush"; reason: "device" };
+
+/**
+ * Mouth mode only: a person pressed to interrupt this speech on a device, which already stopped
+ * its audio.
+ */
+export type CereInterruptedFrame = { ev: "interrupted"; speech_id: string };
+
+/**
+ * Mouth mode only: whether any edge can play the room's speech. Sent right after `mouth_ready` and
+ * on every change.
+ */
+export type CereMouthOnFrame = { ev: "mouth_on"; on: boolean };
+
 export type CereUplinkFrame =
   | CereOpenFrame
   | CereTextFrame
@@ -1016,7 +1043,11 @@ export type CereUplinkFrame =
   | CereGapFrame
   | CereStreamResetFrame
   | CereVoiceMessageFrame
-  | CereMindFrame;
+  | CereMindFrame
+  | CereWithdrawFrame
+  | CereHushFrame
+  | CereInterruptedFrame
+  | CereMouthOnFrame;
 
 /** The **first reversible signal** for interruption. `at_ms` puts both ends on the same instant so the interruption budget is measured against one clock. */
 export type CereSpeechStartFrame = { ev: "speech_start"; utt_id: string; at_ms: number };
@@ -1053,6 +1084,11 @@ export type CereActionIngressFrame = CereActionBase & {
   /** Brain-facing reason and assembled reminder. */
   why: string;
   note?: string;
+  /**
+   * Mouth mode only: the small model handed this ingress off (its letter B) before the room judge
+   * ruled whether the talk was for the terminal. Any other value is absent.
+   */
+  fast?: true;
   /**
    * True when the turn was judged with a camera picture the cerebellum labelled: an
    * `ingress_picture` frame for this `utt_id` follows, after the filler's start, so the filler is
@@ -1114,7 +1150,91 @@ export type CereReactionFrame = { ev: "reaction"; utt_id: string; reaction: Ambi
  * Declaration frame. Following binary frames belong to this speech_id. `marks: true`: the speech's
  * synthesis reports where its sentences end, with `speak_mark`; false or absent, it reports none.
  */
-export type CereSpeakBeginFrame = { ev: "speak_begin"; speech_id: string; marks?: boolean };
+export type CereSpeakBeginFrame = {
+  ev: "speak_begin";
+  speech_id: string;
+  marks?: boolean;
+  /** Mouth mode: what kind of entry was released. */
+  kind?: AmbientMouthKind;
+  /** Mouth mode: the utterance the entry belongs to, when one exists. */
+  utt_id?: string;
+};
+
+/**
+ * Mouth mode: the kinds of entry the cerebellum's mouth releases. `line`, `status`, `progress`,
+ * `filler` and `reply` are the cerebellum's own (`s` ids); `answer` is brain content (`c-` ids).
+ */
+export type AmbientMouthKind = "line" | "status" | "progress" | "filler" | "reply" | "answer";
+
+/** Mouth mode: what is being said of a speech so far, cumulative, without speech markup. */
+export type CereSpeakWordsFrame = {
+  ev: "speak_words";
+  speech_id: string;
+  text: string;
+  /** True once the text is complete. */
+  final: boolean;
+};
+
+/** Mouth mode: why the mouth cut a speech. */
+export type AmbientCutReason = "person" | "hush" | "press" | "withdraw";
+
+/** Mouth mode: stop this speech at the edge now (`stop_audio`). Sent only for `c-` ids. */
+export type CereCutFrame = { ev: "cut"; speech_id: string; reason: AmbientCutReason };
+
+/**
+ * Mouth mode: how one entry ended. `heard` played to the end; `cut` stopped by a person's talk, a
+ * hush or a press (`heard_text` is the heard prefix, `exact` true when it ends at a sentence mark);
+ * `dropped` never heard (queue dropped by talk or hush, no mouth, a cover made stale); `withdrawn`
+ * Skip; `empty` the merge found nothing new (nothing said; a defect); `failed` synthesis error.
+ */
+export type AmbientSaidState = "heard" | "cut" | "dropped" | "withdrawn" | "empty" | "failed";
+
+/** Mouth mode: whether brain content was joined to what the room heard by the merge. */
+export type AmbientMergeOutcome = "none" | "used" | "discarded_late" | "failed";
+
+/**
+ * Mouth mode: the final settlement of one entry, and the last frame for its id. Exactly one for
+ * every cerebellum entry and every `speak` received.
+ */
+export type CereSaidFrame = {
+  ev: "said";
+  speech_id: string;
+  kind: AmbientMouthKind;
+  utt_id?: string;
+  state: AmbientSaidState;
+  reason?: string;
+  /** What was to be said, without speech markup. */
+  text: string;
+  heard_text: string;
+  exact: boolean;
+  joined: boolean;
+  merge: AmbientMergeOutcome;
+  merge_ms?: number;
+  waited_ms?: number;
+};
+
+/** Mouth mode: the kinds of verdict the room judge gives on an interval. */
+export type AmbientVerdictKind =
+  "none" | "ignore" | "ingress" | "reply" | "stop" | "failed" | "degraded";
+
+/**
+ * Mouth mode: the room judge's verdict on an interval the small model already handed off. Comes
+ * after the `action` frame of the same `utt_id`.
+ */
+export type CereVerdictFrame = {
+  ev: "verdict";
+  utt_id: string;
+  kind: AmbientVerdictKind;
+  /** A line of the terminal was heard on the interval before the verdict. */
+  line_heard: boolean;
+};
+
+/**
+ * The connection is in mouth mode from this frame on, on both sides. Sent right after an `open`
+ * that asked for it (`mouth: 1`) when the cerebellum serves the room in mouth mode; re-sent after
+ * every such `open`.
+ */
+export type CereMouthReadyFrame = { ev: "mouth_ready"; version: 1 };
 
 /**
  * One sentence of a speech declared with `marks` has ended. Sent in order, before the speech's
@@ -1227,6 +1347,12 @@ export type AmbientImlogEntry = {
    * (superseded, seat lost, failed, or interrupted before any of it was heard), shown as text.
    */
   unspoken?: boolean;
+  /**
+   * On an unspoken Duoduo answer row: text the brain wrote that is not a reply the room heard.
+   * Surfaces show it collapsed, like thinking, and never push or alert for it. A reader that does
+   * not know the field sees an unspoken answer.
+   */
+  folded?: boolean;
   /** On a `typed` row: the text is a transcribed voice message from this source. */
   voice_source?: AmbientVoiceSource;
   /**
@@ -1293,7 +1419,12 @@ export type CereDownlinkFrame =
   | CereVoiceTranscribedFrame
   | CereCameraFrame
   | CereIngressPictureFrame
-  | CereKeyFrameFrame;
+  | CereKeyFrameFrame
+  | CereMouthReadyFrame
+  | CereSpeakWordsFrame
+  | CereCutFrame
+  | CereSaidFrame
+  | CereVerdictFrame;
 
 // Validate boundary shape here; state-machine invariants remain in the state machine.
 
@@ -1357,7 +1488,8 @@ export function isCereDownlinkFrame(value: unknown): value is CereDownlinkFrame 
             value.speech_id === undefined &&
             isOptionalReaction(value.reaction) &&
             typeof value.why === "string" &&
-            isOptionalString(value.note)
+            isOptionalString(value.note) &&
+            (value.fast === undefined || value.fast === true)
           );
         default:
           return false;
@@ -1372,7 +1504,40 @@ export function isCereDownlinkFrame(value: unknown): value is CereDownlinkFrame 
     case "speak_begin":
       return (
         typeof value.speech_id === "string" &&
-        (value.marks === undefined || typeof value.marks === "boolean")
+        (value.marks === undefined || typeof value.marks === "boolean") &&
+        (value.kind === undefined || isMouthKind(value.kind)) &&
+        isOptionalString(value.utt_id)
+      );
+    case "mouth_ready":
+      return value.version === 1;
+    case "speak_words":
+      return (
+        typeof value.speech_id === "string" &&
+        typeof value.text === "string" &&
+        typeof value.final === "boolean"
+      );
+    case "cut":
+      return typeof value.speech_id === "string" && isCutReason(value.reason);
+    case "said":
+      return (
+        typeof value.speech_id === "string" &&
+        isMouthKind(value.kind) &&
+        isOptionalString(value.utt_id) &&
+        isSaidState(value.state) &&
+        isOptionalString(value.reason) &&
+        typeof value.text === "string" &&
+        typeof value.heard_text === "string" &&
+        typeof value.exact === "boolean" &&
+        typeof value.joined === "boolean" &&
+        isMergeOutcome(value.merge) &&
+        (value.merge_ms === undefined || isFiniteNumber(value.merge_ms)) &&
+        (value.waited_ms === undefined || isFiniteNumber(value.waited_ms))
+      );
+    case "verdict":
+      return (
+        typeof value.utt_id === "string" &&
+        isVerdictKind(value.kind) &&
+        typeof value.line_heard === "boolean"
       );
     case "speak_mark":
       return (
@@ -1421,6 +1586,40 @@ export function isCereDownlinkFrame(value: unknown): value is CereDownlinkFrame 
     default:
       return false;
   }
+}
+
+const MOUTH_KINDS: readonly string[] = ["line", "status", "progress", "filler", "reply", "answer"];
+const CUT_REASONS: readonly string[] = ["person", "hush", "press", "withdraw"];
+const SAID_STATES: readonly string[] = ["heard", "cut", "dropped", "withdrawn", "empty", "failed"];
+const MERGE_OUTCOMES: readonly string[] = ["none", "used", "discarded_late", "failed"];
+const VERDICT_KINDS: readonly string[] = [
+  "none",
+  "ignore",
+  "ingress",
+  "reply",
+  "stop",
+  "failed",
+  "degraded"
+];
+
+function isMouthKind(v: unknown): v is AmbientMouthKind {
+  return typeof v === "string" && MOUTH_KINDS.includes(v);
+}
+
+function isCutReason(v: unknown): v is AmbientCutReason {
+  return typeof v === "string" && CUT_REASONS.includes(v);
+}
+
+function isSaidState(v: unknown): v is AmbientSaidState {
+  return typeof v === "string" && SAID_STATES.includes(v);
+}
+
+function isMergeOutcome(v: unknown): v is AmbientMergeOutcome {
+  return typeof v === "string" && MERGE_OUTCOMES.includes(v);
+}
+
+function isVerdictKind(v: unknown): v is AmbientVerdictKind {
+  return typeof v === "string" && VERDICT_KINDS.includes(v);
 }
 
 /** An ingress's camera picture: a JPEG with its capture time, in standard base64. */
@@ -1478,7 +1677,7 @@ export function cereRecordValidationError(value: unknown): string | undefined {
     } else {
       if (row.at !== null && !isOptionalString(row.at))
         return `${prefix}.at must be a string or null when present`;
-      for (const flag of ["degraded_raw", "unspoken"]) {
+      for (const flag of ["degraded_raw", "unspoken", "folded"]) {
         if (row[flag] !== undefined && typeof row[flag] !== "boolean")
           return `${prefix}.${flag} must be a boolean when present`;
       }
@@ -1508,6 +1707,7 @@ export function isCereUplinkFrame(value: unknown): value is CereUplinkFrame {
         (value.protocol === undefined ||
           (Number.isSafeInteger(value.protocol) && (value.protocol as number) >= 1)) &&
         (value.mind === undefined || isMind(value.mind)) &&
+        (value.mouth === undefined || value.mouth === 1) &&
         cereRecordValidationError(value) === undefined
       );
     case "text":
@@ -1545,6 +1745,13 @@ export function isCereUplinkFrame(value: unknown): value is CereUplinkFrame {
       return isVoiceMessageFrame(value);
     case "mind":
       return isMind(value);
+    case "withdraw":
+    case "interrupted":
+      return typeof value.speech_id === "string";
+    case "hush":
+      return value.reason === "device";
+    case "mouth_on":
+      return typeof value.on === "boolean";
     default:
       return false;
   }

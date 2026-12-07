@@ -560,3 +560,93 @@ describe("open.context rows are transcript rows", () => {
     expect(missingAt.text).toBe("羽衣甘蓝为什么不好喝");
   });
 });
+
+/**
+ * Mouth mode is negotiated per connection and every addition is optional: a peer that never asks
+ * or never answers keeps today's frames. These cells pin the added shapes, so a sender of the
+ * other side cannot drift from them unnoticed.
+ */
+describe("mouth mode frames", () => {
+  it("open carries mouth only as 1", () => {
+    const open = { ev: "open", room: "office", edge: "device", protocol: 4 };
+    expect(isCereUplinkFrame(open)).toBe(true);
+    expect(isCereUplinkFrame({ ...open, mouth: 1 })).toBe(true);
+    expect(isCereUplinkFrame({ ...open, mouth: true })).toBe(false);
+    expect(isCereUplinkFrame({ ...open, mouth: 2 })).toBe(false);
+  });
+
+  it("the new uplink frames", () => {
+    expect(isCereUplinkFrame({ ev: "withdraw", speech_id: "c-u1.1" })).toBe(true);
+    expect(isCereUplinkFrame({ ev: "withdraw" })).toBe(false);
+    expect(isCereUplinkFrame({ ev: "hush", reason: "device" })).toBe(true);
+    expect(isCereUplinkFrame({ ev: "hush", reason: "voice" })).toBe(false);
+    expect(isCereUplinkFrame({ ev: "interrupted", speech_id: "c-u1.1" })).toBe(true);
+    expect(isCereUplinkFrame({ ev: "interrupted" })).toBe(false);
+    expect(isCereUplinkFrame({ ev: "mouth_on", on: false })).toBe(true);
+    expect(isCereUplinkFrame({ ev: "mouth_on", on: "no" })).toBe(false);
+  });
+
+  it("mouth_ready names version 1", () => {
+    expect(isCereDownlinkFrame({ ev: "mouth_ready", version: 1 })).toBe(true);
+    expect(isCereDownlinkFrame({ ev: "mouth_ready" })).toBe(false);
+    expect(isCereDownlinkFrame({ ev: "mouth_ready", version: 2 })).toBe(false);
+  });
+
+  it("speak_begin takes an optional kind and utt_id", () => {
+    const begin = { ev: "speak_begin", speech_id: "s000001" };
+    expect(isCereDownlinkFrame({ ...begin, kind: "line", utt_id: "u1" })).toBe(true);
+    expect(isCereDownlinkFrame({ ...begin, kind: "answer" })).toBe(true);
+    expect(isCereDownlinkFrame({ ...begin, kind: "cover" })).toBe(false);
+    expect(isCereDownlinkFrame({ ...begin, utt_id: 1 })).toBe(false);
+  });
+
+  it("speak_words, cut and verdict", () => {
+    expect(
+      isCereDownlinkFrame({ ev: "speak_words", speech_id: "c-u1.1", text: "So", final: false })
+    ).toBe(true);
+    expect(isCereDownlinkFrame({ ev: "speak_words", speech_id: "c-u1.1", text: "So" })).toBe(false);
+    for (const reason of ["person", "hush", "press", "withdraw"])
+      expect(isCereDownlinkFrame({ ev: "cut", speech_id: "c-u1.1", reason })).toBe(true);
+    expect(isCereDownlinkFrame({ ev: "cut", speech_id: "c-u1.1", reason: "newer" })).toBe(false);
+    expect(
+      isCereDownlinkFrame({ ev: "verdict", utt_id: "u1", kind: "none", line_heard: true })
+    ).toBe(true);
+    expect(
+      isCereDownlinkFrame({ ev: "verdict", utt_id: "u1", kind: "maybe", line_heard: true })
+    ).toBe(false);
+    expect(isCereDownlinkFrame({ ev: "verdict", utt_id: "u1", kind: "none" })).toBe(false);
+  });
+
+  it("said carries its settlement", () => {
+    const said = {
+      ev: "said",
+      speech_id: "c-u1.1",
+      kind: "answer",
+      state: "cut",
+      reason: "person",
+      text: "One. Two.",
+      heard_text: "One.",
+      exact: true,
+      joined: false,
+      merge: "none"
+    };
+    expect(isCereDownlinkFrame(said)).toBe(true);
+    expect(isCereDownlinkFrame({ ...said, utt_id: "u1", merge_ms: 210, waited_ms: 0 })).toBe(true);
+    expect(isCereDownlinkFrame({ ...said, state: "lost" })).toBe(false);
+    expect(isCereDownlinkFrame({ ...said, merge: "maybe" })).toBe(false);
+    expect(isCereDownlinkFrame({ ...said, heard_text: undefined })).toBe(false);
+    expect(isCereDownlinkFrame({ ...said, merge_ms: "fast" })).toBe(false);
+  });
+
+  it("an ingress may say it was handed off fast", () => {
+    const ingress = { ev: "action", action: "ingress", utt_id: "u1", text: "hi", why: "asked" };
+    expect(isCereDownlinkFrame({ ...ingress, fast: true })).toBe(true);
+    expect(isCereDownlinkFrame({ ...ingress, fast: false })).toBe(false);
+  });
+
+  it("a room log entry's folded mark is a boolean", () => {
+    const row = { text: "draft", speaker: "多多", kind: "answer" };
+    expect(isCereDownlinkFrame({ ev: "imlog", entries: [{ ...row, folded: true }] })).toBe(true);
+    expect(isCereDownlinkFrame({ ev: "imlog", entries: [{ ...row, folded: "yes" }] })).toBe(false);
+  });
+});

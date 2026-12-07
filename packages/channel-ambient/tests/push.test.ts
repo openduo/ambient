@@ -269,6 +269,17 @@ describe("push sender", () => {
     expect(posts.map((p) => p.body.grant)).toEqual([a.id]);
   });
 
+  it("never pushes a folded row: written text that is not a reply", async () => {
+    const devices = store();
+    const { device } = pair(devices);
+    devices.setPush(device.id, { grant: "g1", key: KEY });
+    const { s, posts, settle } = sender(devices);
+    s.onRows("pocket", [answer(5, "draft", { unspoken: true, folded: true }), answer(6, "reply")]);
+    await settle();
+    expect(posts).toHaveLength(1);
+    expect(open(KEY, Buffer.from(posts[0]!.body.sealed!, "base64"))).toMatchObject({ seq: 6 });
+  });
+
   it("uses the whole text of a truncated answer and cuts a long one at a grapheme boundary", async () => {
     const devices = store();
     const { device } = pair(devices);

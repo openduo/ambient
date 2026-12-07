@@ -272,6 +272,23 @@ describe("a room with a tenant", () => {
   });
 });
 
+describe("a room in mouth mode", () => {
+  it("names the switch on its ready line; a room without it logs as before", async () => {
+    const { log } = await import("../src/log");
+    const info = vi.spyOn(log, "info");
+    try {
+      makeGateway(["office", "study"], {
+        [path.join("var", "channels", "ambient-study", "descriptor.md")]:
+          "---\nmouth: cerebellum\ndisplay_name: S\n---\n"
+      });
+      const ready = info.mock.calls.filter((c) => c[1] === "room ready").map((c) => c[2]);
+      expect(ready).toEqual([{ room: "office" }, { room: "study", mouth: "cerebellum" }]);
+    } finally {
+      info.mockRestore();
+    }
+  });
+});
+
 /** Persist room_started in each room's own event log as room-local operational evidence. */
 describe("room_started persistence", () => {
   it("writes the startup event to that room's event log", () => {

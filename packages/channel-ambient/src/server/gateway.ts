@@ -51,6 +51,8 @@ export type GatewaySeams = {
     instanceDir: string;
     /** The descriptor's `cerebellum` choice; absent for the default cerebellum. */
     cerebellum?: "alt" | "none";
+    /** The descriptor's `mouth` switch; absent for the channel's mouth. */
+    mouth?: "cerebellum";
     /** The descriptor's `tenant`; absent, the room is its own tenant. */
     tenant?: string;
     /** The tenant notes file: the tenant's, or the room's own when it has no tenant. */
@@ -92,6 +94,7 @@ export function createAmbientGateway(input: {
       cwdAbs: rc.cwdAbs,
       instanceDir: rc.instanceDir,
       ...(rc.cerebellum ? { cerebellum: rc.cerebellum } : {}),
+      ...(rc.mouth ? { mouth: rc.mouth } : {}),
       ...(rc.tenant !== undefined ? { tenant: rc.tenant } : {}),
       tenantNotesPath: tenantNotesPath(config.runtimeDir, rc.tenant ?? rc.roomId),
       explainPlayback: rc.explainPlayback,
@@ -103,7 +106,8 @@ export function createAmbientGateway(input: {
     });
     /** Room-local generation marker for operational event history. */
     store.appendEvent({ type: "room_started", room: rc.roomId, at: now() });
-    log.info(TAG, "room ready", { room: rc.roomId });
+    // The mouth switch is named here, so a start shows it was read before any device connects.
+    log.info(TAG, "room ready", { room: rc.roomId, ...(rc.mouth ? { mouth: rc.mouth } : {}) });
     return {
       roomId: rc.roomId,
       displayName: rc.displayName,

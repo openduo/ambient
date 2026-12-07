@@ -124,6 +124,12 @@ export type BridgeDeps = {
    * message goes to it and none to the cerebellum; absent, the cerebellum transcribes them.
    */
   transcription?: TranscriptionEndpoint;
+  /**
+   * The descriptor says `mouth: cerebellum`: the room asks its cerebellum to own the mouth. Each
+   * connection is in mouth mode only once the cerebellum answers `mouth_ready`; absent, or
+   * unanswered, the room behaves as before.
+   */
+  mouth?: "cerebellum";
   /** Test seam for the transcription endpoint. */
   fetch?: typeof fetch;
   tuning: BridgeTuning;
@@ -917,6 +923,7 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
       noteSkipped: (key, reason) => store.noteSkipped(key, reason)
     },
     delivery,
+    ...(deps.mouth === "cerebellum" ? { mouthRoom: true as const } : {}),
     timeouts: { thinkingFrameMs: tuning.turnThinkingIntervalMs },
     ...(deps.explainPlayback ? { explainPlayback: true } : {}),
     ...(deps.now ? { now: deps.now } : {}),
@@ -1170,6 +1177,7 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
       // Re-hello renews or reclaims the seat without creating another connection.
       hub.claim(slot.conn);
       syncOpen();
+      runtime.syncMouthOn();
       return;
     }
     slot.helloed = true;
@@ -1177,6 +1185,7 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
     slot.conn.audio = slot.audio ?? true;
     hub.add(slot.conn);
     syncOpen();
+    runtime.syncMouthOn();
   }
 
   return {
@@ -1187,6 +1196,7 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
       const patrol = (): void => {
         if (bridgeClosed) return;
         hub.checkLease();
+        runtime.syncMouthOn();
         cancelLease = (deps.scheduler ?? realScheduler).after(tuning.seat.checkMs, patrol);
       };
       cancelLease = (deps.scheduler ?? realScheduler).after(tuning.seat.checkMs, patrol);
@@ -1259,6 +1269,7 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
         hub.addMouth(conn);
         // The first message-mode mouth needs the room session for realtime speech.
         if (hub.messageMode()) syncOpen(true);
+        runtime.syncMouthOn();
       }
 
       return {
@@ -1354,6 +1365,7 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
           slots.delete(socket.id);
           hub.remove(socket.id);
           if (!wasMaster) runtime.dispatch({ t: "peer_disconnect" });
+          runtime.syncMouthOn();
         }
       };
     },

@@ -203,3 +203,38 @@ describe("the env allowlist matches package.json", () => {
     expect(ignored).toEqual(["AMBIENT_E3B_VAD"]);
   });
 });
+
+/** The mouth switch is one room's trial: a kind value would switch every room at once. */
+describe("the descriptor's mouth switch", () => {
+  it("accepts cerebellum on the instance with no issue", () => {
+    expect(resolveAmbientConfig({ instance: { mouth: "cerebellum" }, env: NO_ENV })).toEqual({
+      issues: []
+    });
+  });
+
+  it("records a kind-level value as instance-only", () => {
+    const cfg = resolveAmbientConfig({ kind: { mouth: "cerebellum" }, env: NO_ENV });
+    expect(cfg.issues).toEqual([
+      {
+        layer: "kind",
+        key: "mouth",
+        reason: "instance-only",
+        detail: expect.stringContaining("instance-only")
+      }
+    ]);
+  });
+
+  it("records any other instance value as wrong-type, and the room stays off", () => {
+    for (const value of ["channel", true, 1]) {
+      const cfg = resolveAmbientConfig({ instance: { mouth: value }, env: NO_ENV });
+      expect(cfg.issues).toEqual([
+        {
+          layer: "instance",
+          key: "mouth",
+          reason: "wrong-type",
+          detail: expect.stringContaining("the room keeps the channel's mouth")
+        }
+      ]);
+    }
+  });
+});

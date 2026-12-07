@@ -29,12 +29,25 @@ import type {
   AmbientTurnPhase,
   AmbientVoiceSource,
   CereCancelAckFrame,
+  CereSaidFrame,
+  CereSpeakBeginFrame,
+  CereVerdictFrame,
   CereUplinkFrame,
   EdgeTurnFrame,
   TurnSnapshot
 } from "@openduo/ambient-protocol";
 
 import {
+  MouthCounts,
+  MouthLink,
+  isChannelSpeech,
+  spokenRowOf,
+  stopReasonOf,
+  type Forwarded
+} from "./mouth-link";
+import {
+  buildInputFactsBlock,
+  inputFact,
   buildTypedBlock,
   buildVoiceNoteBlock,
   buildRoomContext,
@@ -220,6 +233,11 @@ export type RuntimeDeps = {
   store: RoomStore;
   /** The room's delivery FIFO; room-speech ingress waits in it (see `delivery-queue.ts`). */
   delivery: DeliveryQueue;
+  /**
+   * The descriptor says `mouth: cerebellum`: `open` asks for mouth mode. The connection is in
+   * mouth mode only once the cerebellum answers `mouth_ready`.
+   */
+  mouthRoom?: true;
   timeouts: RuntimeTimeouts;
   /**
    * The room's doctrine predates `<ambient-playback>` (neither the kind config's body nor the
@@ -254,6 +272,8 @@ type LiveSpeak = {
   recordOnFinal?: CutRow;
   /** Its outbox record arrived: a later record of the same turn is an answer of its own. */
   recorded?: boolean;
+  /** Forwarded to the cerebellum's mouth (mouth mode): no reducer, no queue, no captions here. */
+  mouth?: true;
 };
 
 /**
@@ -277,7 +297,16 @@ type CutRow = {
  * One input handed to the brain. `order` is its delivery order: an answer to a later input is
  * newer, which is all that preemption compares.
  */
-type InputRef = { id: string; message: boolean; order: number };
+type InputRef = {
+  id: string;
+  message: boolean;
+  order: number;
+  /** A playback report or another input of the channel's own, with no words of a person. */
+  reportOnly?: true;
+  /** When it was handed over, and when its call left (ms since the epoch); for the logs. */
+  handedAt: number;
+  sentAt?: number;
+};
 
 /** An input whose answering turn has not started yet. */
 type OpenInput = InputRef & {
@@ -523,7 +552,40 @@ export class BridgeRuntime {
    * the one its feed stops at once the reducer has it stopping. One slot: one speech plays.
    */
   private marks: { speechId: string; ends: SentenceMark[]; stop?: SentenceMark } | null = null;
+  /**
+   * Mouth mode on this cerebellum connection: set by `mouth_ready`, gone with the connection.
+   * Null: the channel's own mouth, as in every room without the switch.
+   */
+  private mouth: MouthLink | null = null;
+  /** The trial measures of mouth mode, by day. They outlive connections. */
+  private readonly mouthCounts = new MouthCounts((message, detail) =>
+    this.deps.onLog?.(message, detail)
+  );
+  /**
+   * Report lines waiting for their speech's `said` (a device hush or press, which the cerebellum
+   * settles after the stop), by speech id.
+   */
+  private readonly mouthPending = new Map<
+    string,
+    { line: Extract<ReportItem, { kind: "interrupted" }>; settle: () => void }
+  >();
+  /**
+   * Lines from `said` frames waiting for the report they belong to: `person` rides the next
+   * ingress (its `said` frames come before that ingress's `action`), `hush` the next hush report,
+   * `reopen` the report sent at the next `mouth_ready`.
+   */
+  private mouthLines: Record<"person" | "hush" | "reopen", ReportItem[]> = {
+    person: [],
+    hush: [],
+    reopen: []
+  };
+  /** When the brain last started working (ms since the epoch); null while it is not. */
+  private workingSince: number | null = null;
   constructor(private readonly deps: RuntimeDeps) {}
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
 
   state(): BridgeCtx {
     return this.ctx;
@@ -554,7 +616,11 @@ export class BridgeRuntime {
     key: string,
     uttId: string | null | undefined,
     fields: Pick<AmbientImlogEntry, "text"> &
-      Partial<Pick<AmbientImlogEntry, "truncated" | "unspoken" | "full_text" | "attachments">>
+      Partial<
+        Pick<AmbientImlogEntry, "truncated" | "unspoken" | "folded" | "full_text" | "attachments">
+      >,
+    /** The messages the row belongs to, when its turn may not be known yet (mouth mode). */
+    messageIds?: readonly string[]
   ): void {
     const entry: AmbientImlogEntry = {
       at: new Date().toISOString(),
@@ -562,7 +628,7 @@ export class BridgeRuntime {
       kind: "answer",
       ...fields,
       ...(uttId ? { utt_id: uttId } : {}),
-      message_ids: [...(this.turnOfKey.get(key)?.messageIds ?? [])]
+      message_ids: [...(messageIds ?? this.turnOfKey.get(key)?.messageIds ?? [])]
     };
     // A failed append loses the row but must not hold the turn open: it settles either way.
     void this.deps.store
@@ -631,6 +697,7 @@ export class BridgeRuntime {
       return;
     }
     const changed = next.working !== this.mind.working;
+    if (changed) this.workingSince = working ? this.now() : null;
     this.mind = next;
     if (this.openSent && this.deps.cerebellum.connected()) {
       this.deps.cerebellum.send({ ev: "mind", ...next });
@@ -716,8 +783,7 @@ export class BridgeRuntime {
     const covered: InputRef[] = [];
     if (!this.openInputs.some((open) => open.id === own.id)) covered.push(own);
     const waiting = this.openInputs.filter((open) => !open.sent);
-    for (const open of this.openInputs)
-      if (open.sent) covered.push({ id: open.id, message: open.message, order: open.order });
+    for (const open of this.openInputs) if (open.sent) covered.push(inputRefOf(open));
     this.openInputs.splice(0, this.openInputs.length, ...waiting);
     this.coverageOf.set(anchor, covered);
     return this.openTurn(anchor, covered);
@@ -822,6 +888,21 @@ export class BridgeRuntime {
   }
 
   onCerebellumFrame(frame: RuntimeCereFrame): void {
+    if (frame.ev === "mouth_ready") {
+      this.onMouthReady();
+      return;
+    }
+    if (this.mouth) {
+      if (this.onMouthFrame(this.mouth, frame)) return;
+    } else if (
+      frame.ev === "speak_words" ||
+      frame.ev === "cut" ||
+      frame.ev === "said" ||
+      frame.ev === "verdict"
+    ) {
+      this.deps.onLog?.("mouth frame outside mouth mode, ignored", { ev: frame.ev });
+      return;
+    }
     // Ownership fence input: following binary belongs to this id.
     if (frame.ev === "speak_begin") {
       this.downlinkOwner = frame.speech_id;
@@ -1008,6 +1089,26 @@ export class BridgeRuntime {
 
   /** Entry point for edge uplink frames. `played` becomes G3 `playback_done` here. */
   onEdgeFrame(frame: RuntimeEdgeFrame): void {
+    const mouth = this.mouth;
+    if (mouth && frame.type === "interrupted") {
+      this.mouthPress(mouth, frame.speech_id);
+      return;
+    }
+    if (mouth && frame.type === "hush") {
+      // The edge stops whatever plays, as before; then the mouth learns of it and settles.
+      this.deps.edge.broadcast({ type: "stop_audio", reason: "hush" });
+      this.dispatch({ t: "hush" });
+      mouth.hush();
+      return;
+    }
+    if (mouth && frame.type === "played" && frame.speech_id === this.edgeDeclared) {
+      this.deps.edge.broadcast({
+        type: "playback",
+        speech_id: frame.speech_id,
+        played_ms: frame.ms,
+        state: "playing"
+      });
+    }
     /**
      * The watermark has a **second consumer**: the downlink unplayed-duration bound.
      * It must be applied *before* the state machine — settling G3 can
@@ -1119,6 +1220,9 @@ export class BridgeRuntime {
   }
 
   onCerebellumDisconnect(): void {
+    // Mouth mode ends with its connection; what it still held is settled below.
+    const mouth = this.mouth;
+    this.mouth = null;
     this.openSent = false;
     this.onStreamReset();
     // Speech ids restart with each cerebellum process, so all playback accounting is epoch-local.
@@ -1146,6 +1250,7 @@ export class BridgeRuntime {
       cut.needHeard = false;
       this.tryWriteCut(cut);
     }
+    if (mouth) this.mouthLost(mouth);
   }
 
   /** Sole entry point. Events from every link enter the reducer here. */
@@ -1192,8 +1297,11 @@ export class BridgeRuntime {
         queued: this.ctx.queue.length
       });
     }
-    const { ctx, effects } = step(this.ctx, event);
-    this.ctx = ctx;
+    const result = step(this.ctx, event);
+    this.ctx = result.ctx;
+    const effects = this.mouth
+      ? this.withMouthLines(this.mouth, event, result.effects)
+      : result.effects;
     // Only the live capture master's playback is known, so only there is an interruption audible.
     // A newer answer's stop (`output`) is reported like the person's: they did not abandon it.
     const audibleUserInterruption =
@@ -1357,6 +1465,7 @@ export class BridgeRuntime {
     uttId: string | null,
     turn: Turn
   ): void {
+    if (this.mouth && this.mouthRecord(this.mouth, input, uttId, turn)) return;
     const key = uttId ?? input.eventId;
     const live = this.live;
     /**
@@ -1464,7 +1573,8 @@ export class BridgeRuntime {
         sent: "",
         dispatched: false,
         opened: false,
-        ended: false
+        ended: false,
+        ...(this.mouth ? { mouth: true as const } : {})
       };
     }
     this.live.raw += input.chunk;
@@ -1489,6 +1599,19 @@ export class BridgeRuntime {
         live.replyTo === anchorEventId ||
         (anchorUtt !== null && live.uttId === anchorUtt));
     if (turn) this.logTurnEnd(anchorEventId ?? null, turn, reason ?? "unknown", 0);
+    // Mouth mode: the mouth withdraws the speech; the written text is kept folded.
+    if (reason === "skipped" && live && ownLive && live.mouth && !live.recorded) {
+      live.ended = true;
+      live.recorded = true;
+      if (live.dispatched) {
+        if (turn) this.addAnswerKey(turn, live.key);
+        if (this.mouth?.get(live.speechId)) this.mouth.withdraw(live.speechId);
+        if (turn) this.writeWrittenRow(`skip:${live.speechId}`, live.raw, live.uttId, turn);
+      }
+      if (turn) this.releaseIfDone(turn);
+      this.noteTerminal();
+      return;
+    }
     // Only a stream with no outbox record is withdrawn; a record already sent stands.
     if (reason === "skipped" && live && ownLive && (!live.ended || live.recordOnFinal)) {
       this.withdrawLive(live, turn);
@@ -1509,10 +1632,16 @@ export class BridgeRuntime {
     if (live && !live.ended) {
       this.flushLive();
       live.ended = true;
-      if (live.opened) this.endSpeak(live.speechId);
+      if (live.opened && live.mouth) this.mouth?.end(live.speechId, this.now());
+      else if (live.opened) this.endSpeak(live.speechId);
     }
     if (live && ownLive) {
       if (turn && live.dispatched) this.addAnswerKey(turn, live.key);
+      // Mouth mode: no record follows, so what was streamed is the written text.
+      if (turn && live.mouth && live.dispatched && !live.recorded) {
+        live.recorded = true;
+        this.writeWrittenRow(`stream:${live.speechId}`, live.raw, live.uttId, turn);
+      }
       // No record follows: a speech cut while streaming keeps what was streamed as its text.
       const cut = live.recordOnFinal;
       if (cut) {
@@ -1563,19 +1692,25 @@ export class BridgeRuntime {
    */
   private logTurnEnd(anchor: string | null, turn: Turn, end: string, textLen: number): void {
     const own = anchor ? this.inputOfEvent.get(anchor) : undefined;
-    const again =
-      !!own &&
-      [...this.coverageOf].some(
-        ([other, covered]) => other !== anchor && covered.some((input) => input.id === own.id)
-      );
     this.deps.onLog?.("brain turn end", {
       input: own?.id ?? null,
       message: own?.message ?? null,
       covered: turn.covered.map((input) => input.id),
-      again,
+      again: this.againOf(anchor),
       end,
       textLen
     });
+  }
+
+  /** Another turn's terminal already covered the anchor's input (`logTurnEnd`). */
+  private againOf(anchor: string | null): boolean {
+    const own = anchor ? this.inputOfEvent.get(anchor) : undefined;
+    return (
+      !!own &&
+      [...this.coverageOf].some(
+        ([other, covered]) => other !== anchor && covered.some((input) => input.id === own.id)
+      )
+    );
   }
 
   /**
@@ -1647,6 +1782,10 @@ export class BridgeRuntime {
   }
 
   private pushSpeakDelta(live: LiveSpeak, delta: string): void {
+    if (live.mouth) {
+      this.pushMouthDelta(live, delta);
+      return;
+    }
     if (!live.dispatched) {
       live.dispatched = true;
       this.pendingText.set(live.speechId, delta);
@@ -1722,6 +1861,518 @@ export class BridgeRuntime {
     this.live.ended = true;
   }
 
+  /*
+   * ── Mouth mode ──
+   *
+   * The cerebellum owns the mouth. The channel forwards the brain's text at once, relays stops,
+   * executes cuts at the edge, and writes rows and report lines from each speech's `said`. The
+   * reducer still orders delivery and reports; nothing of the brain's plays in it.
+   */
+
+  /** Whether an edge can play may have changed: mouth mode tells the cerebellum on a change. */
+  syncMouthOn(): void {
+    this.mouth?.syncMouthOn(this.deps.edge.mouthOn());
+  }
+
+  private onMouthReady(): void {
+    if (!this.deps.mouthRoom || !this.openSent) {
+      this.deps.onLog?.("mouth_ready that was not asked for, ignored", {});
+      return;
+    }
+    if (!this.mouth) {
+      this.mouth = new MouthLink((frame) => this.deps.cerebellum.send(frame));
+      this.deps.onLog?.("mouth mode", {});
+    }
+    this.mouth.ready(this.deps.edge.mouthOn());
+    // The speeches a re-sent `open` ended were settled before this frame: one report for them.
+    this.ownReport("device_lost", this.takeMouthLines("reopen"));
+  }
+
+  /** A downlink frame in mouth mode. Returns false for a frame the common path handles. */
+  private onMouthFrame(mouth: MouthLink, frame: RuntimeCereFrame): boolean {
+    switch (frame.ev) {
+      case "speak_begin":
+        this.mouthBegin(mouth, frame);
+        return true;
+      case "speak_mark":
+        // The mouth chooses where speech stops; the channel no longer does.
+        return true;
+      case "speak_done":
+        // No device reports playback in message mode: the speech counts as played at synthesis.
+        if (this.deps.edge.messageMode()) {
+          this.deps.cerebellum.send({
+            ev: "played",
+            speech_id: frame.speech_id,
+            ms: frame.audio_ms
+          });
+          this.deps.edge.notePlayed(frame.speech_id, frame.audio_ms);
+        }
+        return true;
+      case "speak_error":
+        // Its `said` settles it; penned bytes of it have no future.
+        if (this.pennedAudio?.speechId === frame.speech_id) this.pennedAudio = null;
+        return true;
+      case "speak_words": {
+        const delta = mouth.captionDelta(frame.speech_id, frame.text);
+        if (delta)
+          this.broadcastSaid(
+            frame.speech_id,
+            delta,
+            isChannelSpeech(frame.speech_id) ? "answer" : "reaction"
+          );
+        return true;
+      }
+      case "cut":
+        this.deps.edge.broadcast({
+          type: "stop_audio",
+          speech_id: frame.speech_id,
+          reason: stopReasonOf(frame.reason)
+        });
+        if (this.pennedAudio?.speechId === frame.speech_id) this.pennedAudio = null;
+        return true;
+      case "said":
+        this.mouthSaid(mouth, frame);
+        return true;
+      case "verdict":
+        this.mouthVerdict(frame);
+        return true;
+      case "reaction":
+      case "cancel_ack":
+        this.deps.onLog?.("frame not expected in mouth mode, ignored", { ev: frame.ev });
+        return true;
+      case "action":
+        if (frame.action !== "ack") return false;
+        // The mouth plays a local reply itself: for the room's state it is settled like ignore.
+        this.deps.delivery.remove(frame.utt_id);
+        this.dispatch({ t: "action_ignore", uttId: frame.utt_id });
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /** An entry is released: declared to the edge at once, so its audio follows its declaration. */
+  private mouthBegin(mouth: MouthLink, frame: CereSpeakBeginFrame): void {
+    const speechId = frame.speech_id;
+    this.downlinkOwner = speechId;
+    mouth.released(speechId);
+    this.declareToEdge(speechId);
+    const speech = mouth.get(speechId);
+    this.broadcastTurn({
+      phase: "speaking",
+      message_ids: this.messageIdsOf(speech?.key ?? speechId, speech?.uttId ?? frame.utt_id),
+      speech_id: speechId
+    });
+    this.deps.edge.publishState("speaking");
+  }
+
+  /** A brain delta in mouth mode: the first opens the speech in the mouth, every one goes at once. */
+  private pushMouthDelta(live: LiveSpeak, delta: string): void {
+    const mouth = this.mouth;
+    // The link is gone: its loss settled the speech, and nothing more of it can be said.
+    if (!mouth) return;
+    if (live.dispatched) {
+      mouth.text(live.speechId, delta);
+      return;
+    }
+    live.dispatched = true;
+    live.opened = true;
+    this.openAnswer(live.key);
+    this.mouthCounts.roll(this.now());
+    this.mouthCounts.noteWritten(live.uttId);
+    mouth.open(
+      { speechId: live.speechId, key: live.key, uttId: live.uttId, anchor: live.replyTo ?? null },
+      delta
+    );
+  }
+
+  /**
+   * One outbox record in mouth mode, with a mouth on (or the rest of a speech already forwarded):
+   * its text goes to the mouth at once and is written as the brain wrote it. Returns false when no
+   * mouth is on: the record is then recorded unspoken as in any room.
+   */
+  private mouthRecord(
+    mouth: MouthLink,
+    input: { eventId: string; inReplyToEventId?: string; text: string },
+    uttId: string | null,
+    turn: Turn
+  ): boolean {
+    const key = uttId ?? input.eventId;
+    const live = this.live;
+    const sameTurn =
+      live !== null &&
+      !live.recorded &&
+      this.isSameTurn(live, {
+        uttId,
+        eventId: input.eventId,
+        inReplyToEventId: input.inReplyToEventId
+      });
+    // A stream the channel's own mouth started before mouth mode ends the way it began.
+    if (sameTurn && !live.mouth) return false;
+    const stream = sameTurn && live.mouth && live.dispatched ? live : null;
+    if (!stream && !this.deps.edge.mouthOn()) return false;
+    this.thinkingSentAt = null;
+    const now = this.now();
+    const speechId = stream ? stream.speechId : this.mintSpeechId(key);
+    this.addAnswerKey(turn, stream ? stream.key : key);
+    this.deps.edge.broadcast({
+      type: "answer_final",
+      message_ids: [...turn.messageIds],
+      text: stripSpeechMarkup(input.text),
+      speech_id: speechId
+    });
+    if (stream) {
+      stream.recorded = true;
+      if (!stream.ended) {
+        this.flushTail(stream, input.text);
+        mouth.end(speechId, now);
+        stream.ended = true;
+      } else {
+        // Cut or withdrawn while written: nothing more of it is said.
+        mouth.noteWritten(speechId, now);
+      }
+    } else {
+      if (sameTurn) {
+        // A stream of this turn that never reached the mouth ends with this record.
+        live.recorded = true;
+        live.ended = true;
+      }
+      this.mouthCounts.roll(now);
+      this.mouthCounts.noteWritten(uttId);
+      this.openAnswer(key);
+      mouth.open(
+        { speechId, key, uttId, anchor: input.inReplyToEventId ?? null, writtenAt: now },
+        input.text
+      );
+      mouth.end(speechId, now);
+    }
+    this.writeWrittenRow(input.eventId, input.text, uttId, turn);
+    return true;
+  }
+
+  /**
+   * The brain's text as written, in mouth mode. The spoken row, written from `said`, is the reply
+   * of record, for messages too; this row keeps the text, always folded (never a reply, never
+   * pushed). Without markup, as every answer row: a page hides it while the spoken row says the
+   * same.
+   */
+  private writeWrittenRow(id: string, text: string, uttId: string | null, turn: Turn): void {
+    const words = stripSpeechMarkup(text);
+    if (!words.trim()) return;
+    const key = `text:${id}`;
+    this.openAnswer(key);
+    this.addAnswerKey(turn, key);
+    this.writeAnswerRow(key, uttId, { text: words, unspoken: true, folded: true });
+  }
+
+  /** One entry settled: the spoken row, the surfaces, and the report line of what was not heard. */
+  private mouthSaid(mouth: MouthLink, said: CereSaidFrame): void {
+    const speechId = said.speech_id;
+    this.mouthCounts.roll(this.now());
+    this.mouthCounts.noteSaid(said);
+    // The mouth's `playback_done`: an answer heard to its end means synthesis works, so the next
+    // failure is reported again (nothing of the brain's plays in the reducer in mouth mode).
+    if (said.state === "heard" && isChannelSpeech(speechId)) this.speechFailedReported = false;
+    const speech = mouth.settle(speechId);
+    if (this.pennedAudio?.speechId === speechId) this.pennedAudio = null;
+    if (this.edgeDeclared === speechId) {
+      if (said.state === "heard")
+        this.deps.edge.broadcast({ type: "playback", speech_id: speechId, state: "done" });
+      this.broadcastTurn({
+        phase: "done",
+        message_ids: speech ? this.messageIdsOf(speech.key, speech.uttId) : []
+      });
+      this.deps.edge.publishState(this.ctx.state === "THINKING" ? "thinking" : "listening");
+    }
+    if (!isChannelSpeech(speechId)) {
+      this.writeCoverRow(said);
+      return;
+    }
+    if (!speech) {
+      this.deps.onLog?.("said for a speech not forwarded, ignored", { speechId });
+      return;
+    }
+    // A stream cut or withdrawn while written forwards nothing more.
+    this.closeLive(speechId);
+    if (said.state === "empty") this.logEmptyMerge(speech, said);
+    this.deps.onLog?.("mouth said", {
+      speechId,
+      state: said.state,
+      reason: said.reason ?? null,
+      exact: said.exact,
+      joined: said.joined,
+      merge: said.merge,
+      merge_ms: said.merge_ms ?? null,
+      waited_ms: said.waited_ms ?? null
+    });
+    const row = spokenRowOf(said);
+    if (row)
+      this.writeAnswerRow(
+        speech.key,
+        speech.uttId,
+        row,
+        this.messageIdsOf(speech.key, speech.uttId)
+      );
+    else this.settleAnswer(speech.key);
+    if (said.state === "cut" && said.heard_text && this.deps.edge.liveMouth()) {
+      this.deps.edge.broadcast({
+        type: "tts_interrupted",
+        speech_id: speechId,
+        heard: said.heard_text,
+        ...(said.text.startsWith(said.heard_text)
+          ? { unheard: said.text.slice(said.heard_text.length) }
+          : {})
+      });
+    }
+    this.mouthLine(speech, said);
+  }
+
+  /** A cerebellum entry's spoken row: written only when some of it was heard. */
+  private writeCoverRow(said: CereSaidFrame): void {
+    if (!said.heard_text.trim()) return;
+    const entry: AmbientImlogEntry = {
+      at: new Date().toISOString(),
+      speaker: DUODUO_LABEL,
+      kind: said.kind,
+      text: said.heard_text,
+      ...(said.state === "heard" ? {} : { truncated: true, full_text: said.text }),
+      ...(said.utt_id ? { utt_id: said.utt_id } : {})
+    };
+    void this.deps.store.appendImlog([entry]).catch((error: unknown) =>
+      (this.deps.onError ?? this.deps.onLog)?.("cover row append failed", {
+        error: String(error)
+      })
+    );
+  }
+
+  /**
+   * The report line of a settled brain speech the room did not hear in full. A line already
+   * waiting for this `said` (a device hush or press) takes its facts; otherwise the line waits for
+   * the report it belongs to.
+   */
+  private mouthLine(speech: Forwarded, said: CereSaidFrame): void {
+    const text = said.text || stripSpeechMarkup(speech.text);
+    const line = lineOfSaid(speech.speechId, said, text);
+    const pending = this.mouthPending.get(speech.speechId);
+    if (pending) {
+      this.mouthPending.delete(speech.speechId);
+      if (line?.kind === "interrupted") {
+        pending.line.text = line.text;
+        if (line.heard !== undefined) pending.line.heard = line.heard;
+        if (line.exact) pending.line.exact = true;
+      } else {
+        this.swapLine(pending.line, line);
+      }
+      pending.settle();
+      return;
+    }
+    if (!line) return;
+    switch (said.reason) {
+      case "person":
+      case "press":
+        this.mouthLines.person.push(line);
+        return;
+      case "hush":
+        this.mouthLines.hush.push(line);
+        return;
+      case "reopen":
+        this.mouthLines.reopen.push(line);
+        return;
+      case "withdraw":
+        // The brain's own Skip took it back: nothing to report, or the brain may say it after all.
+        return;
+      case "no_mouth":
+        // No edge could play it: reported at once, as the base reports a lost device.
+        this.ownReport("device_lost", [line]);
+        return;
+    }
+    // Failed: reported at once, as the base reports a speech that could not play.
+    this.ownReport("speech_failed", [line]);
+  }
+
+  /** Replace a report line not yet handed to the brain, or take it out. */
+  private swapLine(old: ReportItem, next: ReportItem | null): void {
+    for (const items of [this.stepItems, ...this.reports.map((report) => report.items)]) {
+      const at = items.indexOf(old);
+      if (at < 0) continue;
+      if (next) items.splice(at, 1, next);
+      else items.splice(at, 1);
+    }
+  }
+
+  private takeMouthLines(bucket: keyof BridgeRuntime["mouthLines"]): ReportItem[] {
+    const lines = this.mouthLines[bucket];
+    this.mouthLines[bucket] = [];
+    return lines;
+  }
+
+  /** Lines that wait for the `said` of these speeches: the device stopped before the mouth knew. */
+  private pendingLines(speeches: readonly Forwarded[]): ReportItem[] {
+    const lines: ReportItem[] = [];
+    for (const speech of speeches) {
+      if (this.mouthPending.has(speech.speechId)) continue;
+      const pending = this.interruptedLine(speech.speechId, stripSpeechMarkup(speech.text), true);
+      this.mouthPending.set(speech.speechId, pending);
+      lines.push(pending.line);
+    }
+    return lines;
+  }
+
+  /**
+   * The reducer's step in mouth mode, given the lines it reports: an ingress carries the lines of
+   * what its talk stopped (their `said` frames came before its `action`), a hush the lines of what
+   * it stopped.
+   */
+  private withMouthLines(
+    mouth: MouthLink,
+    event: BridgeEvent,
+    effects: BridgeEffect[]
+  ): BridgeEffect[] {
+    if (event.t === "action_ingress") {
+      const lines = this.takeMouthLines("person");
+      if (!lines.length) return effects;
+      this.stepItems.push(...lines);
+      const report: BridgeEffect = { e: "report", reason: "barge_in", force: false };
+      const at = effects.findIndex((effect) => effect.e === "forward_ingress");
+      return at < 0
+        ? [...effects, report]
+        : [...effects.slice(0, at), report, ...effects.slice(at)];
+    }
+    if (event.t === "hush") {
+      this.stepItems.push(...this.takeMouthLines("hush"), ...this.pendingLines(mouth.unsettled()));
+    }
+    return effects;
+  }
+
+  /** A device press on a speech: the edge stops at once, then the mouth learns of it. */
+  private mouthPress(mouth: MouthLink, speechId: string): void {
+    this.deps.edge.broadcast({ type: "stop_audio", speech_id: speechId, reason: "barge_in" });
+    mouth.interrupted(speechId);
+    // A press drops what waits as well; their `said` frames settle the lines of this report.
+    this.ownReport("barge_in", this.pendingLines(mouth.unsettled()));
+  }
+
+  /** A report of the channel's own, outside any reducer step. */
+  private ownReport(reason: PlaybackReason, items: ReportItem[]): void {
+    if (!items.length) return;
+    this.dispatchDepth += 1;
+    try {
+      this.stepItems.push(...items);
+      this.perform({ e: "report", reason, force: false });
+    } finally {
+      this.dispatchDepth -= 1;
+    }
+    if (this.dispatchDepth === 0) this.closeStep();
+  }
+
+  /**
+   * The link was lost in mouth mode: no `said` will come. Every forwarded speech without one is
+   * recorded unspoken (heard, amount unknown, when it was released) and reported once, with the
+   * lines still waiting for a report; lines waiting for a `said` keep their text alone.
+   */
+  private mouthLost(mouth: MouthLink): void {
+    const waited = new Set(this.mouthPending.keys());
+    for (const pending of this.mouthPending.values()) pending.settle();
+    this.mouthPending.clear();
+    const lines = [
+      ...this.takeMouthLines("person"),
+      ...this.takeMouthLines("hush"),
+      ...this.takeMouthLines("reopen")
+    ];
+    for (const speech of mouth.unsettled()) {
+      mouth.settle(speech.speechId);
+      this.closeLive(speech.speechId);
+      const messageIds = this.messageIdsOf(speech.key, speech.uttId);
+      if (speech.released)
+        this.writeAnswerRow(
+          speech.key,
+          speech.uttId,
+          { text: "", truncated: true, full_text: speech.text },
+          messageIds
+        );
+      else if (speech.text.trim())
+        this.writeAnswerRow(
+          speech.key,
+          speech.uttId,
+          { text: speech.text, unspoken: true },
+          messageIds
+        );
+      else this.settleAnswer(speech.key);
+      if (waited.has(speech.speechId)) continue;
+      const text = stripSpeechMarkup(speech.text);
+      lines.push(
+        speech.released
+          ? this.interruptedLine(speech.speechId, text, false).line
+          : { kind: "skipped", key: speech.speechId, text }
+      );
+    }
+    this.ownReport("cerebellum_lost", lines);
+  }
+
+  /**
+   * The room judge's verdict on talk already handed to the brain. Ruled not for the brain while
+   * the brain still works on it: the fact goes into the running turn as an input of its own.
+   */
+  private mouthVerdict(verdict: CereVerdictFrame): void {
+    this.mouthCounts.roll(this.now());
+    this.mouthCounts.noteVerdict(verdict);
+    if (verdict.kind !== "none" && verdict.kind !== "ignore") return;
+    const open = this.openInputs.find((input) => input.id === verdict.utt_id);
+    if (!this.mind.working || !open) {
+      this.deps.onLog?.("verdict recorded", {
+        uttId: verdict.utt_id,
+        kind: verdict.kind,
+        line_heard: verdict.line_heard
+      });
+      return;
+    }
+    const id = `verdict-${verdict.utt_id}`;
+    this.deps.onLog?.("verdict handed over", { uttId: verdict.utt_id, kind: verdict.kind });
+    this.handOver({
+      id,
+      message: false,
+      reportOnly: true,
+      reports: [],
+      cancelFirst: false,
+      facts: [inputFact.ruledOut(open.handedAt)],
+      request: (prefix) => ({
+        uttId: id,
+        reportId: id,
+        text: "",
+        note: prefix(undefined, this.deps.edge.masterSurface(), null)
+      })
+    });
+  }
+
+  /** One defect record per empty merge: ids, times and flags only, never text. */
+  private logEmptyMerge(speech: Forwarded, said: CereSaidFrame): void {
+    const anchor = speech.anchor;
+    const own = anchor ? this.inputOfEvent.get(anchor) : undefined;
+    const covered =
+      this.turnOfKey.get(speech.key)?.covered ??
+      (anchor ? this.coverageOf.get(anchor) : undefined) ??
+      (own ? [own] : []);
+    const handed = covered.map((input) => input.handedAt);
+    const written = stripSpeechMarkup(speech.text).length;
+    this.deps.onLog?.("mouth empty merge", {
+      speechId: speech.speechId,
+      anchor,
+      input: own?.id ?? null,
+      start: handed.length ? Math.min(...handed) : null,
+      end: speech.writtenAt ?? null,
+      again: this.againOf(anchor),
+      reportOnly: own?.reportOnly === true,
+      covered: covered.map((input) => ({
+        id: input.id,
+        handedAt: input.handedAt,
+        sentAt: input.sentAt ?? null
+      })),
+      kept_share: written ? said.heard_text.length / written : null,
+      merge_ms: said.merge_ms ?? null,
+      waited_ms: said.waited_ms ?? null
+    });
+  }
+
   openCerebellum(input: {
     room: string;
     /** The descriptor's `tenant`; absent, the room is its own tenant and the frame omits it. */
@@ -1736,7 +2387,8 @@ export class BridgeRuntime {
       edge: input.edge,
       protocol: CERE_PROTOCOL_MAJOR,
       context: input.context,
-      mind: { ...this.mind }
+      mind: { ...this.mind },
+      ...(this.deps.mouthRoom ? { mouth: 1 as const } : {})
     });
     this.openSent = true;
   }
@@ -1802,7 +2454,9 @@ export class BridgeRuntime {
     why: string | undefined,
     reports: readonly PlaybackReport[],
     surface: AmbientSurface | null,
-    place: AmbientPlace | null
+    place: AmbientPlace | null,
+    /** Mouth mode: facts about this input; none in any other room. */
+    facts: readonly string[] = []
   ): string {
     // The first ingress on each daemon connection carries the notes paths once.
     const notesBlock = this.owesNotesPath ? buildRoomNotesBlock(this.deps.store.notesPath()) : null;
@@ -1848,6 +2502,7 @@ export class BridgeRuntime {
       tenantNotesBlock,
       roomContext,
       ...reportBlocks,
+      facts.length ? buildInputFactsBlock(facts) : null,
       why,
       placeBlock,
       surfaceBlock
@@ -1937,6 +2592,7 @@ export class BridgeRuntime {
       reportOnly: false,
       reports,
       cancelFirst: false,
+      ...(this.mouth && effect.fast ? { facts: [inputFact.fast] } : {}),
       request: (prefix) => ({
         uttId: effect.uttId,
         ...(key ?? {}),
@@ -1987,6 +2643,7 @@ export class BridgeRuntime {
       reportOnly: true,
       reports,
       cancelFirst,
+      ...(this.mouth ? { facts: [inputFact.reportOnly] } : {}),
       request: (prefix) => ({
         uttId: first.id,
         ...key,
@@ -2021,6 +2678,11 @@ export class BridgeRuntime {
     reportOnly: boolean;
     reports: PlaybackReport[];
     cancelFirst: boolean;
+    /**
+     * Mouth mode: facts about this input for the brain, placed in its prefix. A report-only input
+     * with facts is sent even when it has no playback lines.
+     */
+    facts?: string[];
     request: (
       prefix: (
         why: string | undefined,
@@ -2031,6 +2693,10 @@ export class BridgeRuntime {
   }): void {
     // A new turn: its first thinking event reaches the page at once.
     this.thinkingSentAt = null;
+    const facts = [...(input.facts ?? [])];
+    // Mouth mode: an input handed over while the brain works may be covered by that work.
+    if (this.mouth && !input.reportOnly && this.mind.working && this.workingSince !== null)
+      facts.unshift(inputFact.whileWorking(this.workingSince));
     /**
      * A report takes the order of the person's newest input handed over before it: the brain's
      * answer to it queues behind the answer to that input and never preempts it, so reports
@@ -2040,6 +2706,8 @@ export class BridgeRuntime {
       id: input.id,
       message: input.message,
       order: input.reportOnly ? this.inputOrder : ++this.inputOrder,
+      ...(input.reportOnly ? { reportOnly: true as const } : {}),
+      handedAt: this.now(),
       eventId: null,
       sent: false
     };
@@ -2060,7 +2728,11 @@ export class BridgeRuntime {
        * A report of its own whose lines were all taken back while it waited (a withdrawn speech,
        * or folded into a hush) has nothing to say: it is not sent.
        */
-      if (input.reportOnly && input.reports.every((r) => !r.items.length && !r.force)) {
+      if (
+        input.reportOnly &&
+        !input.facts?.length &&
+        input.reports.every((r) => !r.items.length && !r.force)
+      ) {
         for (const report of input.reports) {
           const index = this.reports.indexOf(report);
           if (index >= 0) this.reports.splice(index, 1);
@@ -2073,16 +2745,20 @@ export class BridgeRuntime {
       }
       // Advance context only after delivery; ingresses may resolve out of order.
       const sentAt: string = new Date().toISOString();
-      if (!this.deps.brain.reportsSent) open.sent = true;
+      if (!this.deps.brain.reportsSent) {
+        open.sent = true;
+        open.sentAt = this.now();
+      }
       // A call that throws at once fails like one that rejects: it must not stop the hand-off line.
       let sent: Promise<string>;
       try {
         sent = this.deps.brain.ingress(
           input.request((why, surface, place) =>
-            this.buildIngressPrefix(why, input.reports, surface, place)
+            this.buildIngressPrefix(why, input.reports, surface, place, facts)
           ),
           () => {
             open.sent = true;
+            open.sentAt = this.now();
           }
         );
       } catch (error) {
@@ -2095,7 +2771,7 @@ export class BridgeRuntime {
             const index = this.reports.indexOf(report);
             if (index >= 0) this.reports.splice(index, 1);
           }
-          this.inputOfEvent.set(eventId, { id: open.id, message: open.message, order: open.order });
+          this.inputOfEvent.set(eventId, inputRefOf(open));
           open.eventId = eventId;
           this.deps.onIngressResult?.(input.id);
           if (!this.lastIngressAt || sentAt > this.lastIngressAt) this.lastIngressAt = sentAt;
@@ -2141,6 +2817,13 @@ export class BridgeRuntime {
   }
 
   private apply(effect: BridgeEffect, audibleUserInterruption: boolean): void {
+    /**
+     * Mouth mode: nothing of the brain's plays in the reducer, so its stops name no speech. What
+     * plays belongs to the cerebellum, which cuts it itself on talk and on a spoken stop: a `cut`
+     * for whatever entry it releases, cover or content, which becomes a named `stop_audio` here.
+     * An id-less stop would end its entry behind its back. A device hush sends its own stop.
+     */
+    if (this.mouth && effect.e === "interrupt" && effect.speechId === undefined) return;
     // Nothing speaks without a mouth on; the page must not show "speaking". `received` is
     // sent from the delivery itself (`deliver`), which may wait in the FIFO.
     if ((effect.e === "speak" || effect.e === "play") && this.deps.edge.mouthOn()) {
@@ -2501,6 +3184,55 @@ export class BridgeRuntime {
         break;
     }
   }
+}
+
+/**
+ * The report line of a settled brain speech, or null when the room heard it all or it needs none:
+ * cut with a heard part, an interrupted line; never heard, a skipped line.
+ */
+function lineOfSaid(speechId: string, said: CereSaidFrame, text: string): ReportItem | null {
+  switch (said.state) {
+    case "cut":
+    case "failed":
+      if (said.heard_text)
+        return {
+          kind: "interrupted",
+          key: speechId,
+          text,
+          heard: said.heard_text,
+          ...(said.exact ? { exact: true } : {}),
+          pending: false,
+          settled: Promise.resolve()
+        };
+      // A cut speech was playing: what of it was heard is unknown, never "not heard at all".
+      if (said.state === "cut")
+        return {
+          kind: "interrupted",
+          key: speechId,
+          text,
+          pending: false,
+          settled: Promise.resolve()
+        };
+      return { kind: "skipped", key: speechId, text };
+    case "dropped":
+      return { kind: "skipped", key: speechId, text };
+    case "heard":
+    case "withdrawn":
+    case "empty":
+      return null;
+  }
+}
+
+/** An input as a turn's coverage keeps it. */
+function inputRefOf(open: OpenInput): InputRef {
+  return {
+    id: open.id,
+    message: open.message,
+    order: open.order,
+    ...(open.reportOnly ? { reportOnly: true as const } : {}),
+    handedAt: open.handedAt,
+    ...(open.sentAt !== undefined ? { sentAt: open.sentAt } : {})
+  };
 }
 
 function sameSteps(a: AmbientStep[] | undefined, b: AmbientStep[] | undefined): boolean {

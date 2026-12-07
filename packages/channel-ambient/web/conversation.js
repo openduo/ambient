@@ -335,6 +335,17 @@ export function createConversation(deps) {
       entry.lossNote = note;
     }
   }
+  /** Texts the room heard, by utterance: a folded row saying the same is hidden. */
+  const spokenTexts = new Map();
+  function noteSpoken(box, uttId, text) {
+    const said = String(text ?? "").trim();
+    if (!said) return;
+    if (!spokenTexts.has(uttId)) spokenTexts.set(uttId, new Set());
+    spokenTexts.get(uttId).add(said);
+    for (const fold of box.querySelectorAll(".answer-folded")) {
+      if (fold.dataset.uttId === uttId && fold.foldText === said) fold.hidden = true;
+    }
+  }
   function appendImlogEntries(entries, { live = true } = {}) {
     const box = $("messages");
     const flushAmbient = () => {
@@ -396,6 +407,27 @@ export function createConversation(deps) {
         continue;
       }
       flushAmbient();
+      /**
+       * Text the brain wrote that is not a reply the room heard: kept folded, like thinking, and
+       * never shown as a reply. While it says what the spoken row of its utterance says, there is
+       * nothing to unfold, so it is hidden.
+       */
+      if (e.folded) {
+        const fold = document.createElement("details");
+        fold.className = "ambient-records answer-folded";
+        fold.dataset.at = e.at || "";
+        if (e.utt_id) fold.dataset.uttId = e.utt_id;
+        fold.foldText = String(e.text ?? "").trim();
+        const summary = document.createElement("summary");
+        summary.textContent = t("message.folded", { time: fmtAt(e.at) });
+        const text = document.createElement("p");
+        text.textContent = e.text || "";
+        fold.append(summary, text);
+        fold.hidden = Boolean(e.utt_id) && (spokenTexts.get(e.utt_id)?.has(fold.foldText) ?? false);
+        insertByTime(box, fold);
+        continue;
+      }
+      if (mine && e.utt_id && !e.unspoken) noteSpoken(box, e.utt_id, e.text);
       /**
        * Final imlog rows replace matching live previews. Keep an unmatched preview rather than
        * discarding content that may never have been persisted.

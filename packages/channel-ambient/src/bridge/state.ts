@@ -97,6 +97,8 @@ export type BridgeEvent =
       why?: string;
       /** Filler audio already synthesized for immediate playback. */
       reaction?: { speechId: string };
+      /** Mouth mode: handed off before the room judge ruled; passed through to the hand-off. */
+      fast?: true;
     }
   | {
       t: "output";
@@ -164,6 +166,8 @@ export type BridgeEffect =
       text: string;
       note?: string;
       why?: string;
+      /** As on `action_ingress`. */
+      fast?: true;
       typedAt?: string;
       attachments?: AmbientAttachment[];
       voice?: AmbientVoiceSource;
@@ -465,7 +469,8 @@ export function step(prev: BridgeCtx, ev: BridgeEvent): StepResult {
         uttId: ev.uttId,
         text: ev.text,
         note: ev.note,
-        ...(ev.why !== undefined ? { why: ev.why } : {})
+        ...(ev.why !== undefined ? { why: ev.why } : {}),
+        ...(ev.fast ? { fast: true as const } : {})
       });
       break;
     }

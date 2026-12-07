@@ -98,6 +98,25 @@ export function resolveAmbientConfig(input: AmbientConfigInput = {}): AmbientEff
     });
   }
 
+  // The mouth switch is a room's trial; a kind value would switch every room at once.
+  if (input.kind?.mouth !== undefined) {
+    issues.push({
+      layer: "kind",
+      key: "mouth",
+      reason: "instance-only",
+      detail: "mouth is an instance-only field; the kind layer ignores it"
+    });
+  }
+  const rawMouth = input.instance?.mouth;
+  if (rawMouth !== undefined && rawMouth !== "cerebellum") {
+    issues.push({
+      layer: "instance",
+      key: "mouth",
+      reason: "wrong-type",
+      detail: `"mouth" is ${JSON.stringify(rawMouth)}, and only "cerebellum" is defined; the room keeps the channel's mouth`
+    });
+  }
+
   const env = input.env ?? process.env;
 
   for (const key of Object.keys(env).sort()) {

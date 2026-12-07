@@ -325,6 +325,32 @@ describe("the descriptor's tenant", () => {
   });
 });
 
+describe("the descriptor's mouth switch", () => {
+  const load = (kitchen: string) =>
+    loadAmbientRuntimeConfig({
+      runtimeInfo: runtimeInfo(),
+      seams: seams(
+        { [descriptorPath("ambient-kitchen")]: kitchen },
+        { [CHANNELS]: ["ambient-kitchen", "ambient-study"] }
+      )
+    });
+
+  it("is read from the descriptor; a room without it has none", () => {
+    const { rooms } = load("---\ncerebellum: alt\nmouth: cerebellum\n---\n");
+    expect(rooms.map((r) => [r.roomId, r.mouth])).toEqual([
+      ["kitchen", "cerebellum"],
+      ["study", undefined]
+    ]);
+    expect(rooms[1]).not.toHaveProperty("mouth");
+  });
+
+  it("an unknown value leaves the room off and is reported", () => {
+    const { rooms, issues } = load("---\nmouth: channel\n---\n");
+    expect(rooms[0]).not.toHaveProperty("mouth");
+    expect(issues).toContainEqual(expect.stringContaining("mouth — wrong-type"));
+  });
+});
+
 /** Both would read one `tenants/<name>/people.md`, so the start is refused, naming the rooms. */
 describe("tenant notes files that would collide", () => {
   const load = (descriptors: Record<string, string>) =>

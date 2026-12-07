@@ -28,6 +28,11 @@ export type AmbientRoomConfig = {
    */
   cerebellum?: "alt" | "none";
   /**
+   * The descriptor's `mouth` switch. `cerebellum`: the room asks its cerebellum to own the mouth
+   * (mouth mode, negotiated per connection). Absent: the channel's mouth, as before.
+   */
+  mouth?: "cerebellum";
+  /**
    * The descriptor's `tenant`: rooms of one tenant share face numbers and the tenant notes.
    * Absent: the room is its own tenant.
    */
@@ -264,6 +269,7 @@ export function loadAmbientRuntimeConfig(input: {
       ...(instance?.cerebellum === "alt" || instance?.cerebellum === "none"
         ? { cerebellum: instance.cerebellum }
         : {}),
+      ...(instance?.mouth === "cerebellum" ? { mouth: "cerebellum" as const } : {}),
       ...(typeof rawTenant === "string" ? { tenant: rawTenant } : {}),
       explainPlayback: ![kindBody, descriptorBody].some((body) =>
         body.includes("<ambient-playback>")

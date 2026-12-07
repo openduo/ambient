@@ -153,6 +153,7 @@ export async function main(): Promise<void> {
         cwdAbs,
         instanceDir,
         cerebellum,
+        mouth,
         tenant,
         tenantNotesPath,
         explainPlayback,
@@ -210,6 +211,7 @@ export async function main(): Promise<void> {
           explainPlayback,
           // No link: the room takes text only.
           ...(link ? { cerebellum: link } : {}),
+          ...(mouth ? { mouth } : {}),
           ...(transcription ? { transcription } : {}),
           tuning: tuning.tuning,
           // Only a room whose cerebellum asks for the camera ever receives video to keep.

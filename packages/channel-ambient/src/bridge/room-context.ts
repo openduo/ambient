@@ -377,3 +377,28 @@ export function buildCameraBlock(input: {
     "</ambient-camera>"
   ].join("\n");
 }
+
+/**
+ * Facts about one input that only mouth mode gives: what the brain could not know from the input
+ * alone. Each fact is one sentence; times are UTC.
+ */
+export const inputFact = {
+  whileWorking: (since: number): string =>
+    `This input arrived while you were working on an earlier input (since ${clockOf(since)} UTC).`,
+  reportOnly: "This is only a playback report; nobody spoke.",
+  fast: "This was handed to you before the room judge ruled whether it was for you.",
+  ruledOut: (handedAt: number): string =>
+    `The room judge ruled that the room talk handed to you at ${clockOf(handedAt)} UTC was not for you. ` +
+    "If you have not written anything for it yet, end your turn with Skip. " +
+    "If you already wrote something, it is said: do nothing more about it."
+};
+
+/** HH:MM:SS of a time, UTC. */
+function clockOf(ms: number): string {
+  return new Date(ms).toISOString().slice(11, 19);
+}
+
+/** The facts of one input, in the prefix before it. */
+export function buildInputFactsBlock(facts: readonly string[]): string {
+  return ["<ambient-input-facts>", ...facts, "</ambient-input-facts>"].join("\n");
+}

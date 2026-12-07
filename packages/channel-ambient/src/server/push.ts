@@ -73,9 +73,9 @@ export function seal(key: Buffer, plaintext: Buffer): Buffer {
   return Buffer.concat([nonce, body, cipher.getAuthTag()]);
 }
 
-/** A row the phone treats as 多多's answer, with text to show. */
+/** A row the phone treats as 多多's answer, with text to show. A folded row is no reply. */
 function answerText(row: AmbientRecordRow): string | null {
-  if (row.speaker !== DUODUO_LABEL || row.kind !== "answer") return null;
+  if (row.speaker !== DUODUO_LABEL || row.kind !== "answer" || row.folded) return null;
   const shown = shownRecordRow(row);
   const text = shown.full_text ?? shown.text;
   return text.trim() ? text : null;

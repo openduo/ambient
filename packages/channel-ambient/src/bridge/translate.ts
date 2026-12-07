@@ -174,7 +174,8 @@ export function translateCerebellumFrame(
           // and untagged, it stays in the prefix, where it cannot read as the person's words.
           ...(frame.note !== undefined ? { note: frame.note } : { why: frame.why }),
           // The reducer needs only the synthesized speech id; spoken text is owned upstream.
-          reaction: frame.reaction ? { speechId: frame.reaction.speech_id } : undefined
+          reaction: frame.reaction ? { speechId: frame.reaction.speech_id } : undefined,
+          ...(frame.fast === true ? { fast: true as const } : {})
         }
       };
     }
@@ -226,6 +227,14 @@ export function translateCerebellumFrame(
 
     case "voice_transcribed":
       // A voice-message request/response consumed by the transport (`cere-client.ts`); no room event.
+      return {};
+
+    case "mouth_ready":
+    case "speak_words":
+    case "cut":
+    case "said":
+    case "verdict":
+      // Mouth mode: the runtime's mouth link reads these; the audio plane has no event for them.
       return {};
   }
 }

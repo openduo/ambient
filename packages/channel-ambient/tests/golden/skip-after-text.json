@@ -1,0 +1,223 @@
+[
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "conn": "dev"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "ready",
+      "api": 2,
+      "seq": "number",
+      "turn": null,
+      "messages": []
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "audio_params",
+      "rate": 16000,
+      "frame_ms": 120
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "open",
+      "room": "office",
+      "edge": "device",
+      "protocol": 4,
+      "context": [],
+      "mind": {
+        "working": false
+      }
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "knowledge"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "stream_reset"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "role": "master",
+      "state": "listening"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "stop_audio",
+      "reason": "barge_in"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "turn",
+      "phase": "received",
+      "message_ids": [],
+      "text": "They were talking among themselves."
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "mind",
+      "working": true
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "state": "thinking"
+    }
+  },
+  {
+    "to": "brain",
+    "text": "<ambient-room-context file=\"<dir>/imlog-<date>.jsonl\" raw=\"<dir>/transcript-<date>.jsonl\" rows=\"0\" order=\"chronological\"/>\n\naddressed to the terminal\n\nThey were talking among themselves.",
+    "key": ""
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "turn",
+      "phase": "speaking",
+      "message_ids": [],
+      "text": "Perhaps "
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "speech",
+      "speech_id": "c-u1.1"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "duoduo_said",
+      "speech_id": "c-u1.1",
+      "text": "Perhaps ",
+      "kind": "answer"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "speak",
+      "speech_id": "c-u1.1",
+      "utt_id": "u1"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "speak_text",
+      "speech_id": "c-u1.1",
+      "t": "Perhaps "
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "state": "speaking"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "audio": 1
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "knowledge"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "turn",
+      "phase": "idle",
+      "message_ids": []
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "stop_audio",
+      "speech_id": "c-u1.1",
+      "reason": "superseded"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "cancel",
+      "speech_id": "c-u1.1",
+      "reason": "superseded"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "state": "thinking"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "mind",
+      "working": false
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "state": "listening"
+    }
+  },
+  {
+    "to": "event",
+    "event": {
+      "at": "<time>",
+      "type": "speech_skipped",
+      "key": "u1",
+      "reason": "brain_skip"
+    }
+  }
+]

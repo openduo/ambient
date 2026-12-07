@@ -90,7 +90,10 @@ class Element {
   }
   querySelectorAll(selector: string): Element[] {
     return this.children.flatMap((node) => [
-      ...(selector === "[data-said-preview]" && node.dataset.saidPreview ? [node] : []),
+      ...((selector === "[data-said-preview]" && node.dataset.saidPreview) ||
+      (selector.startsWith(".") && node.className.split(" ").includes(selector.slice(1)))
+        ? [node]
+        : []),
       ...node.querySelectorAll(selector)
     ]);
   }
@@ -285,6 +288,55 @@ describe("source-backed conversation rows", () => {
     h.conversation.appendImlogEntries([row], { live: false });
     h.conversation.handleFrame({ type: "row", seq: 9, row });
     expect(h.$("messages").children).toHaveLength(1);
+  });
+
+  it("shows a folded row closed, as the brain's text, never as a reply", () => {
+    const h = column();
+    h.conversation.appendImlogEntries([
+      {
+        at: "2026-09-13T03:00:00Z",
+        speaker: "多多",
+        kind: "answer",
+        text: "A note to self",
+        utt_id: "u1",
+        unspoken: true,
+        folded: true
+      }
+    ]);
+    const node = h.$("messages").children[0]!;
+    expect(node.tagName.toLowerCase()).toBe("details");
+    expect(node.className).toContain("answer-folded");
+    expect(node.open).toBeFalsy();
+    expect(node.hidden).toBe(false);
+    expect(node.textContent).toContain("原稿");
+    expect(node.textContent).toContain("A note to self");
+  });
+
+  it("hides a folded row while the spoken row of its utterance says the same", () => {
+    const h = column();
+    const row = (fields: Record<string, unknown>) => ({
+      at: "2026-09-13T03:00:00Z",
+      speaker: "多多",
+      kind: "answer",
+      utt_id: "u1",
+      ...fields
+    });
+    h.conversation.appendImlogEntries([
+      row({ text: "Same words.", unspoken: true, folded: true, seq: 1 }),
+      row({ text: "Other words.", unspoken: true, folded: true, seq: 2 }),
+      row({ text: "Same words.", seq: 3 })
+    ]);
+    const folds = h.$("messages").children.filter((n) => n.className.includes("answer-folded"));
+    expect(folds.map((n) => n.hidden)).toEqual([true, false]);
+    // A fold written after its spoken row is hidden at once.
+    h.conversation.appendImlogEntries([
+      row({ text: "Same words.", unspoken: true, folded: true, seq: 4 })
+    ]);
+    const last = h
+      .$("messages")
+      .children.filter((n) => n.className.includes("answer-folded"))
+      .at(-1)!;
+    expect(last.hidden).toBe(true);
   });
 
   it("shows the whole answer on a truncated row, not only the heard prefix", () => {

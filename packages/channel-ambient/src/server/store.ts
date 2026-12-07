@@ -45,6 +45,7 @@ function renderImlogLine(e: ImlogEntry, at: string): string {
     ...(e.degraded_raw ? { degraded_raw: true } : {}),
     ...(e.truncated ? { truncated: true } : {}),
     ...(e.unspoken ? { unspoken: true } : {}),
+    ...(e.folded ? { folded: true } : {}),
     ...(e.voice_source ? { voice_source: e.voice_source } : {}),
     ...(typeof e.seq === "number" ? { seq: e.seq } : {}),
     ...(e.message_ids ? { message_ids: e.message_ids } : {}),

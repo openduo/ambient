@@ -1,0 +1,470 @@
+[
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "conn": "dev"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "ready",
+      "api": 2,
+      "seq": "number",
+      "turn": null,
+      "messages": []
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "audio_params",
+      "rate": 16000,
+      "frame_ms": 120
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "open",
+      "room": "office",
+      "edge": "device",
+      "protocol": 4,
+      "context": [],
+      "mind": {
+        "working": false
+      }
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "knowledge"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "stream_reset"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "role": "master",
+      "state": "listening"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "stop_audio",
+      "reason": "barge_in"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "turn",
+      "phase": "received",
+      "message_ids": [],
+      "text": "Read the first note."
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "mind",
+      "working": true
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "state": "thinking"
+    }
+  },
+  {
+    "to": "brain",
+    "text": "<ambient-room-context file=\"<dir>/imlog-<date>.jsonl\" raw=\"<dir>/transcript-<date>.jsonl\" rows=\"0\" order=\"chronological\"/>\n\naddressed to the terminal\n\nRead the first note.",
+    "key": ""
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "stop_audio",
+      "reason": "barge_in"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "turn",
+      "phase": "received",
+      "message_ids": [],
+      "text": "Read the second note instead."
+    }
+  },
+  {
+    "to": "brain",
+    "text": "<ambient-room-context file=\"<dir>/imlog-<date>.jsonl\" raw=\"<dir>/transcript-<date>.jsonl\" rows=\"0\" order=\"chronological\"/>\n\naddressed to the terminal\n\nRead the second note instead.",
+    "key": ""
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "knowledge"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "answer_final",
+      "message_ids": [],
+      "text": "First part. Second part.",
+      "speech_id": "c-u1.1"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "turn",
+      "phase": "speaking",
+      "message_ids": [],
+      "text": "First part. Second part."
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "speech",
+      "speech_id": "c-u1.1"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "duoduo_said",
+      "speech_id": "c-u1.1",
+      "text": "First part. Second part.",
+      "kind": "answer"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "speak",
+      "speech_id": "c-u1.1",
+      "utt_id": "u1"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "speak_text",
+      "speech_id": "c-u1.1",
+      "t": "First part. Second part."
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "speak_end",
+      "speech_id": "c-u1.1"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "state": "speaking"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "mind",
+      "working": false
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "audio": 1
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "audio": 1
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "playback",
+      "speech_id": "c-u1.1",
+      "played_ms": 20,
+      "state": "playing"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "played",
+      "speech_id": "c-u1.1",
+      "ms": 20
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "knowledge"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "answer_final",
+      "message_ids": [],
+      "text": "The second note is short.",
+      "speech_id": "c-u2.2"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "stop_audio",
+      "speech_id": "c-u1.1",
+      "reason": "superseded"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "cancel",
+      "speech_id": "c-u1.1",
+      "reason": "superseded"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "tts_interrupted",
+      "speech_id": "c-u1.1",
+      "heard": "First part.",
+      "unheard": " Second part."
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "turn",
+      "phase": "speaking",
+      "message_ids": [],
+      "text": "The second note is short."
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "speech",
+      "speech_id": "c-u2.2"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "duoduo_said",
+      "speech_id": "c-u2.2",
+      "text": "The second note is short.",
+      "kind": "answer"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "speak",
+      "speech_id": "c-u2.2",
+      "utt_id": "u2"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "speak_text",
+      "speech_id": "c-u2.2",
+      "t": "The second note is short."
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "speak_end",
+      "speech_id": "c-u2.2"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "mind",
+      "working": true
+    }
+  },
+  {
+    "to": "brain",
+    "text": "<ambient-room-context file=\"<dir>/imlog-<date>.jsonl\" raw=\"<dir>/transcript-<date>.jsonl\" rows=\"0\" order=\"chronological\"/>\n\n<ambient-playback reason=\"newer_answer\">\n<tts_interrupted heard=\"First part.\" unheard=\" Second part.\" estimated=\"true\"/>\n</ambient-playback>",
+    "key": "r:playback-1"
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "row",
+      "seq": "number",
+      "row": {
+        "at": "<time>",
+        "speaker": "多多",
+        "kind": "answer",
+        "text": "First part.",
+        "truncated": true,
+        "full_text": "First part. Second part.",
+        "utt_id": "u1",
+        "message_ids": [],
+        "seq": "number"
+      }
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "turn",
+      "phase": "idle",
+      "message_ids": []
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "audio": 1
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "playback",
+      "speech_id": "c-u2.2",
+      "played_ms": 20,
+      "state": "done"
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "turn",
+      "phase": "done",
+      "message_ids": []
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "meta",
+      "state": "thinking"
+    }
+  },
+  {
+    "to": "cerebellum",
+    "frame": {
+      "ev": "played",
+      "speech_id": "c-u2.2",
+      "ms": 20
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "row",
+      "seq": "number",
+      "row": {
+        "at": "<time>",
+        "speaker": "多多",
+        "kind": "answer",
+        "text": "The second note is short.",
+        "utt_id": "u2",
+        "message_ids": [],
+        "seq": "number"
+      }
+    }
+  },
+  {
+    "to": "edge",
+    "edge": "dev",
+    "frame": {
+      "type": "turn",
+      "phase": "idle",
+      "message_ids": []
+    }
+  },
+  {
+    "to": "row",
+    "row": {
+      "at": "<time>",
+      "speaker": "多多",
+      "kind": "answer",
+      "text": "First part.",
+      "utt_id": "u1",
+      "truncated": true,
+      "seq": "number",
+      "message_ids": [],
+      "full_text": "First part. Second part."
+    }
+  },
+  {
+    "to": "row",
+    "row": {
+      "at": "<time>",
+      "speaker": "多多",
+      "kind": "answer",
+      "text": "The second note is short.",
+      "utt_id": "u2",
+      "seq": "number",
+      "message_ids": []
+    }
+  },
+  {
+    "to": "event",
+    "event": {
+      "at": "<time>",
+      "type": "speech_skipped",
+      "key": "u1",
+      "reason": "interrupted:superseded"
+    }
+  }
+]
