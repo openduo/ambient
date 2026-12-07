@@ -93,15 +93,26 @@ describe("the vendored protocol module", () => {
     }
   }, 60_000);
 
-  /** The marker's name, version and reading are restated on the page; they must not drift. */
+  /** The marker's name and reading are restated on the page; they must not drift. */
   it("pins the page's media marker to the protocol's", () => {
     expect(media.LIVE_MEDIA_PARAM).toBe(PROTOCOL_MEDIA_PARAM);
-    expect(media.LIVE_MEDIA_VERSION).toBe(PROTOCOL_MEDIA_VERSION);
     for (const value of [undefined, null, true, false, 0, 1, 2, 1.5, "1", -1, {}, 2 ** 53]) {
       for (const offered of [1, 2]) {
         expect(media.readMetaMedia(value, offered)).toEqual(parseMetaMedia(value, offered));
       }
     }
+  });
+});
+
+describe("the page's framing version", () => {
+  /**
+   * Deliberately not pinned to the protocol's `LIVE_MEDIA_VERSION`: the protocol's highest version
+   * (2) sends video as parts, and the page sends each access unit as one message, so it offers
+   * version 1 and the channel answers 1. The page may never offer more than the protocol knows.
+   */
+  it("is version 1 and never above the protocol's highest", () => {
+    expect(media.LIVE_MEDIA_VERSION).toBe(1);
+    expect(media.LIVE_MEDIA_VERSION).toBeLessThanOrEqual(PROTOCOL_MEDIA_VERSION);
   });
 });
 

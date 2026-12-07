@@ -484,11 +484,18 @@ export function parseLiveAudio(raw: string | null): boolean | undefined | null {
  * version)`; without that echo the connection runs unframed (one Opus packet per binary frame) and
  * gets no camera request. Fixed for the connection's life, like `audio`. An invalid value closes
  * the connection with 1008 `media must be a positive integer`.
+ *
+ * Version 1 sends each video access unit as one binary message; version 2 sends it as parts, so
+ * audio can travel between them (`LIVE_MEDIA_PARTS_VERSION`). An edge that offers 1 keeps version
+ * 1 on a channel that knows 2.
  */
 export const LIVE_MEDIA_PARAM = "media";
 
+/** The first media framing version whose video messages are parts (`camera.ts`). */
+export const LIVE_MEDIA_PARTS_VERSION = 2;
+
 /** The highest media framing version this contract defines. */
-export const LIVE_MEDIA_VERSION = 1;
+export const LIVE_MEDIA_VERSION = 2;
 
 /**
  * The `media` query value of `/live`: absent (`undefined`), or decimal digits without sign or

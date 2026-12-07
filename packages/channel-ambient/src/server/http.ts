@@ -946,7 +946,8 @@ export function createAmbientHttpServer(options: AmbientHttpOptions): AmbientHtt
   }
 
   // One bound for text and binary: a larger message closes the connection with 1009. A camera
-  // request carries it as `max_frame_bytes`.
+  // request carries it as `max_frame_bytes`. On framing version 2 a video message is one part, so
+  // this bounds each part; the bridge bounds the reassembled chunk by the same value.
   const wss = new WebSocketServer({ server, path: "/live", maxPayload: LIVE_MAX_FRAME_BYTES });
   // Transport heartbeat reaps sockets that died without a close frame; seat liveness remains the
   // bridge lease's responsibility.

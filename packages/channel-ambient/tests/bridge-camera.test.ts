@@ -4,7 +4,7 @@
 /**
  * The camera transport through the bridge: the `media` echo, binary demultiplexing, the seat lease,
  * the camera request relay and its gates, the request check and the decline on the edge's behalf,
- * the edge's own decline and the vision-off status.
+ * the edge's own decline and the vision-off status, and the video parts of framing version 2.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -17,6 +17,8 @@ import {
   MEDIA_KIND_AUDIO,
   MEDIA_KIND_VIDEO,
   VideoPartReassembler,
+  cutVideoChunk,
+  decodeEdgeMediaFrame,
   encodeEdgeVideoFrame,
   type AmbientCameraCapture,
   type CereDownlinkFrame,
@@ -92,6 +94,18 @@ function deltaFrame(seq: number, rate?: { fps: number; bitrate: number }): Uint8
 
 function audioFrame(...opus: number[]): Uint8Array {
   return new Uint8Array([MEDIA_KIND_AUDIO, ...opus]);
+}
+
+const hex = (b: Uint8Array): string => Buffer.from(b).toString("hex");
+
+/**
+ * A version 1 video frame as the messages a version 2 edge sends for it: parts of at most `size`
+ * payload bytes. A frame that fits one part is a single message, part 0 marked last.
+ */
+function partsOf(frame: Uint8Array, size: number): Uint8Array[] {
+  const decoded = decodeEdgeMediaFrame(frame);
+  if (!decoded.ok || decoded.kind !== "video") throw new Error("not a video frame");
+  return cutVideoChunk(decoded.chunk, size);
 }
 
 function fakeCere() {
@@ -220,20 +234,22 @@ function join(h: H, id: string, media?: number) {
   return { edge, port };
 }
 
-/** A framed capture master that the cerebellum asked for video. */
-function asked(h: H, id = "c1") {
-  const e = join(h, id, 1);
+/** A framed capture master that the cerebellum asked for video, on framing version `media`. */
+function asked(h: H, id = "c1", media = 1) {
+  const e = join(h, id, media);
   h.cere().say({ ev: "camera", capture: CAPTURE });
   return e;
 }
 
 describe("the media echo on the first meta", () => {
-  it("answers min(offer, 1) on the first meta, and nothing when the edge offered none", () => {
+  it("answers min(offer, 2) on the first meta, and nothing when the edge offered none", () => {
     const h = build();
     for (const [id, media, echo] of [
       ["c1", 1, 1],
-      ["c2", 7, 1],
-      ["c3", undefined, undefined]
+      ["c2", 2, 2],
+      ["c3", 3, 2],
+      ["c4", 7, 2],
+      ["c5", undefined, undefined]
     ] as const) {
       const edge = fakeEdge(id);
       h.bridge.attachEdge(edge.socket, media === undefined ? {} : { media });
@@ -626,6 +642,32 @@ describe("the request check and the decline on the edge's behalf", () => {
     expect(h.bridge.visionOff()).toEqual({ reason: "nonconforming" });
   });
 
+  // Framing version 2 judges the reassembled chunk the same way. A key frame without a start code
+  // never reaches the judge as a chunk (the reassembler drops it), and is declined as `annex_b`.
+  it.each(declineCases)(
+    "declines a key frame that breaks %s on framing version 2 as on version 1",
+    (check, frame) => {
+      const h = build();
+      const { edge, port } = asked(h, "c1", 2);
+      for (const part of partsOf(frame, 5)) port.binary(part);
+      expect(h.cere().chunks()).toHaveLength(0);
+      expect(edge.camera().at(-1)).toEqual({
+        type: "camera",
+        capture: null,
+        max_frame_bytes: LIVE_MAX_FRAME_BYTES,
+        reason: "nonconforming"
+      });
+      expect(h.logged("camera declined for the edge: nonconforming")).toEqual([
+        { message: "camera declined for the edge: nonconforming", detail: { conn: "c1", check } }
+      ]);
+      expect(h.bridge.visionOff()).toEqual({ reason: "nonconforming" });
+      // Not a bad frame, and nothing more is taken from the connection.
+      for (const part of partsOf(frame, 5)) port.binary(part);
+      expect(h.logged("edge sent bad binary frame")).toHaveLength(0);
+      expect(h.logged("camera declined for the edge: nonconforming")).toHaveLength(1);
+    }
+  );
+
   it("accepts the swapped size, an absent view and the range ends of the rate", () => {
     const h = build();
     const { edge, port } = asked(h);
@@ -882,5 +924,503 @@ describe("the edge's decline and vision off", () => {
     port.binary(keyFrame(1, { payload: big.subarray(0, LIVE_MAX_FRAME_BYTES - 64) }));
     expect(h.logs.some((l) => l.message.startsWith("video backlog full"))).toBe(true);
     expect(h.bridge.visionOff()).toBeNull();
+  });
+});
+
+/** Framing version 2: the edge cuts a video access unit into parts, with audio between them. */
+describe("video parts on framing version 2", () => {
+  /**
+   * Two edges, one per framing version, fed the same frames on separate bridges. A version 2 edge
+   * sends each video frame as parts of five payload bytes; audio goes as it is.
+   */
+  function bothVersions(script: Uint8Array[]) {
+    return ([1, 2] as const).map((media) => {
+      const h = build();
+      const { edge, port } = asked(h, "c1", media);
+      for (const item of script) {
+        const messages = media === 2 && item[0] === MEDIA_KIND_VIDEO ? partsOf(item, 5) : [item];
+        for (const message of messages) port.binary(message);
+      }
+      return {
+        toCerebellum: h
+          .cere()
+          .binaries()
+          .map((b) => hex(b)),
+        toEdge: edge.frames,
+        visionOff: h.bridge.visionOff(),
+        logs: h.logs
+      };
+    });
+  }
+
+  it("reassembles the parts of a chunk and relays it with header fields, blocks and payload", () => {
+    const h = build();
+    const { port, edge } = asked(h, "c1", 2);
+    expect(edge.frames[0]).toMatchObject({ type: "meta", media: 2 });
+    for (const part of partsOf(keyFrame(5, { view: "room" }), 5)) port.binary(part);
+    for (const part of partsOf(deltaFrame(6, { fps: 12, bitrate: 600_000 }), 2)) port.binary(part);
+    const chunks = h.cere().chunks();
+    expect(chunks.map((c) => [c.seq, c.key])).toEqual([
+      [5, true],
+      [6, false]
+    ]);
+    expect(Array.from(chunks[0]!.payload)).toEqual(Array.from(KEY_PAYLOAD));
+    expect(new TextDecoder().decode(chunks[0]!.configJson)).toBe(
+      '{"width":1280,"height":720,"view":"room"}'
+    );
+    expect(new TextDecoder().decode(chunks[1]!.rateJson)).toBe('{"fps":12,"bitrate":600000}');
+    // The chunk is judged and logged like a version 1 frame's.
+    expect(h.logged("camera sps")).toHaveLength(1);
+    expect(edge.camera()).toHaveLength(1);
+  });
+
+  it("takes a chunk in a single part, part 0 marked last", () => {
+    const h = build();
+    const { port } = asked(h, "c1", 2);
+    const frame = partsOf(keyFrame(0), LIVE_MAX_FRAME_BYTES);
+    expect(frame).toHaveLength(1);
+    port.binary(frame[0]!);
+    expect(
+      h
+        .cere()
+        .chunks()
+        .map((c) => c.seq)
+    ).toEqual([0]);
+  });
+
+  it("relays to the cerebellum the very bytes a version 1 edge's frames produce", () => {
+    const script = [
+      keyFrame(0),
+      deltaFrame(1),
+      audioFrame(7, 8),
+      deltaFrame(2, { fps: 12, bitrate: 600_000 }),
+      keyFrame(3, { view: "room" }),
+      deltaFrame(4)
+    ];
+    const [v1, v2] = bothVersions(script);
+    expect(v1!.toCerebellum.length).toBeGreaterThan(0);
+    expect(v2!.toCerebellum).toEqual(v1!.toCerebellum);
+    expect(v2!.toEdge.slice(1)).toEqual(v1!.toEdge.slice(1));
+    expect(v2!.logs.map((l) => l.message)).toEqual(v1!.logs.map((l) => l.message));
+  });
+
+  it("forwards audio between the parts of a chunk in order and leaves the chunk alone", () => {
+    const h = build();
+    const { port } = asked(h, "c1", 2);
+    const parts = partsOf(keyFrame(5), 5);
+    expect(parts).toHaveLength(3);
+    const first = audioFrame(1, 2);
+    port.binary(parts[0]!);
+    port.binary(first);
+    // The audio is on its way before the chunk is complete, as the very bytes that came.
+    expect(h.cere().binaries()).toEqual([first]);
+    expect(h.cere().binaries()[0]).toBe(first);
+    port.binary(parts[1]!);
+    port.binary(audioFrame(3));
+    port.binary(parts[2]!);
+    expect(
+      h
+        .cere()
+        .binaries()
+        .filter((b) => b[0] === MEDIA_KIND_AUDIO)
+        .map((b) => Array.from(b))
+    ).toEqual([
+      [MEDIA_KIND_AUDIO, 1, 2],
+      [MEDIA_KIND_AUDIO, 3]
+    ]);
+    const chunks = h.cere().chunks();
+    expect(chunks.map((c) => c.seq)).toEqual([5]);
+    expect(Array.from(chunks[0]!.payload)).toEqual(Array.from(KEY_PAYLOAD));
+    expect(h.logged("edge sent bad binary frame")).toHaveLength(0);
+  });
+
+  it("renews the seat lease on audio between parts, and on no video part", () => {
+    const owner = (audioBetween: boolean) => {
+      let clock = 0;
+      const h = build({ now: () => clock });
+      const { port } = asked(h, "c1", 2);
+      clock += TUNING.seat.starveMs + 1;
+      for (const part of partsOf(keyFrame(0), 5)) {
+        port.binary(part);
+        if (audioBetween) port.binary(audioFrame(1));
+      }
+      h.fire(TUNING.seat.checkMs);
+      return h.bridge.captureOwner();
+    };
+    expect(owner(false)).toBeNull();
+    expect(owner(true)).toBe("c1");
+  });
+
+  it("drops a malformed frame that is not video alone, and the chunk in progress survives it", () => {
+    const h = build();
+    const { port } = asked(h, "c1", 2);
+    const parts = partsOf(keyFrame(5), 5);
+    port.binary(parts[0]!);
+    port.binary(new Uint8Array(0));
+    port.binary(new Uint8Array([0x03, 1]));
+    port.binary(new Uint8Array([MEDIA_KIND_AUDIO]));
+    port.binary(parts[1]!);
+    port.binary(parts[2]!);
+    expect(
+      h
+        .logged("edge sent bad binary frame")
+        .map((l) => [l.detail!.kind, l.detail!.rule, l.detail!.count])
+    ).toEqual([[null, "empty", 1]]);
+    expect(
+      h
+        .cere()
+        .chunks()
+        .map((c) => c.seq)
+    ).toEqual([5]);
+  });
+
+  it("drops the video of a connection not asked silently, whatever its parts", () => {
+    const h = build();
+    const { port } = join(h, "c1", 2);
+    for (const part of partsOf(keyFrame(0), 5)) port.binary(part);
+    port.binary(new Uint8Array([MEDIA_KIND_VIDEO, 0xff]));
+    expect(h.cere().binaries()).toHaveLength(0);
+    expect(h.logged("edge sent bad binary frame")).toHaveLength(0);
+  });
+
+  describe("a chunk that does not complete", () => {
+    const bad = (h: H) =>
+      h.logged("edge sent bad binary frame").map((l) => [l.detail!.rule, l.detail!.count]);
+
+    it("a lost part drops the chunk, which is logged, and the next key frame resumes", () => {
+      const h = build();
+      const { port, edge } = asked(h, "c1", 2);
+      const parts = partsOf(keyFrame(0), 4);
+      expect(parts).toHaveLength(4);
+      port.binary(parts[0]!);
+      port.binary(parts[1]!);
+      port.binary(parts[3]!);
+      expect(h.cere().chunks()).toHaveLength(0);
+      expect(bad(h)).toEqual([["part_order", 1]]);
+      // A drop is not a decline: the camera stays on.
+      expect(edge.camera()).toHaveLength(1);
+      for (const part of partsOf(keyFrame(1), 4)) port.binary(part);
+      expect(
+        h
+          .cere()
+          .chunks()
+          .map((c) => c.seq)
+      ).toEqual([1]);
+      expect(edge.camera()).toHaveLength(1);
+    });
+
+    it("parts out of order drop the chunk and every part after it", () => {
+      const h = build();
+      const { port } = asked(h, "c1", 2);
+      const parts = partsOf(keyFrame(0), 4);
+      for (const i of [0, 2, 1, 3]) port.binary(parts[i]!);
+      expect(h.cere().chunks()).toHaveLength(0);
+      expect(bad(h)).toEqual([["part_order", 1]]);
+      for (const part of partsOf(deltaFrame(1), 4)) port.binary(part);
+      for (const part of partsOf(keyFrame(3), 4)) port.binary(part);
+      expect(
+        h
+          .cere()
+          .chunks()
+          .map((c) => c.seq)
+      ).toEqual([1, 3]);
+    });
+
+    it("a part that repeats seq differently drops the chunk", () => {
+      const h = build();
+      const { port } = asked(h, "c1", 2);
+      const parts = partsOf(keyFrame(0), 5);
+      const other = partsOf(keyFrame(1), 5);
+      port.binary(parts[0]!);
+      port.binary(other[1]!);
+      port.binary(parts[2]!);
+      expect(h.cere().chunks()).toHaveLength(0);
+      expect(bad(h)).toEqual([["part_mismatch", 1]]);
+    });
+
+    // The protocol's contract: a chunk the next part 0 cuts short ends silently, it is no error.
+    it("a part 0 cuts an incomplete chunk short: nothing is logged, and the new chunk relays", () => {
+      const h = build();
+      const { port } = asked(h, "c1", 2);
+      port.binary(partsOf(keyFrame(0), 4)[0]!);
+      for (const part of partsOf(keyFrame(1), 4)) port.binary(part);
+      expect(
+        h
+          .cere()
+          .chunks()
+          .map((c) => c.seq)
+      ).toEqual([1]);
+      expect(bad(h)).toEqual([]);
+    });
+
+    it("a malformed part 0 that cuts an incomplete chunk short is one bad binary frame, by its rule", () => {
+      const h = build();
+      const { port, edge } = asked(h, "c1", 2);
+      port.binary(partsOf(keyFrame(0), 4)[0]!);
+      // A reserved flag bit on a part 0: the incomplete chunk is cut short and this part is malformed.
+      const reserved = new Uint8Array(partsOf(keyFrame(1), 4)[0]!);
+      reserved[1]! |= 0x80;
+      port.binary(reserved);
+      expect(h.cere().chunks()).toHaveLength(0);
+      expect(bad(h)).toEqual([["reserved_flag", 1]]);
+      expect(edge.camera()).toHaveLength(1);
+      // The count shows only at the first and every 500th drop: the part above counted once if
+      // the 500th drop is the stray part number 500 less one, and not one earlier.
+      const stray = partsOf(keyFrame(2), 4)[1]!;
+      for (let i = 0; i < BINARY_DROP_LOG_EVERY - 2; i++) port.binary(stray);
+      expect(bad(h)).toEqual([["reserved_flag", 1]]);
+      port.binary(stray);
+      expect(bad(h)).toEqual([
+        ["reserved_flag", 1],
+        ["part_order", BINARY_DROP_LOG_EVERY]
+      ]);
+    });
+
+    it("drops a chunk above LIVE_MAX_FRAME_BYTES and resumes at the next key frame", () => {
+      const h = build();
+      const { port, edge } = asked(h, "c1", 2);
+      const big = new Uint8Array(LIVE_MAX_FRAME_BYTES + 1).fill(1);
+      big.set([0, 0, 0, 1, 0x65]);
+      // Each message is within the bound the socket enforces; only the chunk is above it.
+      const parts = partsOf(keyFrame(0, { payload: big }), LIVE_MAX_FRAME_BYTES / 2);
+      expect(parts).toHaveLength(3);
+      for (const part of parts) {
+        expect(part.length).toBeLessThanOrEqual(LIVE_MAX_FRAME_BYTES);
+        port.binary(part);
+      }
+      expect(h.cere().chunks()).toHaveLength(0);
+      expect(bad(h)).toEqual([["chunk_too_large", 1]]);
+      expect(edge.camera()).toHaveLength(1);
+      for (const part of partsOf(keyFrame(1), 4)) port.binary(part);
+      expect(
+        h
+          .cere()
+          .chunks()
+          .map((c) => c.seq)
+      ).toEqual([1]);
+    });
+
+    it("logs every drop of a connection by one count, the first and then every 500th", () => {
+      const h = build();
+      const { port } = asked(h, "c1", 2);
+      // Part 1 with no chunk in progress is `part_order`, and so is every one after it.
+      const stray = partsOf(keyFrame(0), 4)[1]!;
+      for (let i = 0; i < 2 * BINARY_DROP_LOG_EVERY; i++) port.binary(stray);
+      expect(bad(h)).toEqual([
+        ["part_order", 1],
+        ["part_order", BINARY_DROP_LOG_EVERY],
+        ["part_order", 2 * BINARY_DROP_LOG_EVERY]
+      ]);
+    });
+
+    it("takes no 14-byte video frame: a version 1 frame on a version 2 connection is dropped", () => {
+      const h = build();
+      const { port, edge } = asked(h, "c1", 2);
+      port.binary(keyFrame(0));
+      port.binary(deltaFrame(1));
+      expect(h.cere().chunks()).toHaveLength(0);
+      expect(bad(h)).toEqual([["part_order", 1]]);
+      expect(edge.camera()).toHaveLength(1);
+    });
+  });
+
+  // A chunk cut off by the camera being turned off never completes: its remaining parts are
+  // refused, not stitched onto the head of the old chunk. A seat change and a pause pass through
+  // the camera off, and so reset it too.
+  describe("the chunk in progress is reset", () => {
+    const cases: Array<[string, (h: H, port: ReturnType<typeof join>["port"]) => void]> = [
+      [
+        "when the camera is turned off and on",
+        (h) => {
+          h.cere().say({ ev: "camera", capture: null });
+          h.cere().say({ ev: "camera", capture: CAPTURE });
+        }
+      ],
+      [
+        "when the room is paused and resumed",
+        (_h, port) => {
+          port.text(JSON.stringify({ type: "mute", on: false }));
+          port.text(JSON.stringify({ type: "mute", on: true }));
+        }
+      ],
+      [
+        "when the seat changes hands and comes back",
+        (h, port) => {
+          join(h, "c2", 2);
+          port.text(
+            JSON.stringify({ type: "hello", room: "office", conn: "c1", edge: "web", aec: true })
+          );
+          expect(h.bridge.captureOwner()).toBe("c1");
+        }
+      ]
+    ];
+
+    it.each(cases)("%s", (_name, interrupt) => {
+      const h = build();
+      const { port } = asked(h, "c1", 2);
+      const parts = partsOf(keyFrame(5), 5);
+      port.binary(parts[0]!);
+      port.binary(parts[1]!);
+      interrupt(h, port);
+      port.binary(parts[2]!);
+      expect(h.cere().chunks()).toHaveLength(0);
+      const rules = h.logged("edge sent bad binary frame").map((l) => l.detail!.rule);
+      expect(rules).toEqual(["part_order"]);
+    });
+
+    it("a new chunk after the reset relays whole", () => {
+      const h = build();
+      const { port } = asked(h, "c1", 2);
+      const parts = partsOf(keyFrame(5), 5);
+      port.binary(parts[0]!);
+      h.cere().say({ ev: "camera", capture: null });
+      h.cere().say({ ev: "camera", capture: CAPTURE });
+      for (const part of partsOf(keyFrame(6), 5)) port.binary(part);
+      expect(
+        h
+          .cere()
+          .chunks()
+          .map((c) => c.seq)
+      ).toEqual([6]);
+      expect(h.logged("edge sent bad binary frame")).toHaveLength(0);
+    });
+
+    // A restart with changed values is not a camera off: an edge's in-flight tail of the old chunk
+    // completes it, as a whole old frame that arrives after the new request does on version 1.
+    it("a camera restart with changed values leaves the chunk in progress alone, as on version 1", () => {
+      const restart = (h: H) =>
+        h.cere().say({
+          ev: "camera",
+          capture: { ...CAPTURE, video: { ...CAPTURE.video, fps: 20 } }
+        });
+      const outcome = (media: 1 | 2) => {
+        const h = build();
+        const { port, edge } = asked(h, "c1", media);
+        // A frame the changed request accepts: its rate is within the new fps.
+        const frame = keyFrame(5, { fps: 20 });
+        if (media === 1) {
+          restart(h);
+          port.binary(frame);
+        } else {
+          const parts = partsOf(frame, 5);
+          port.binary(parts[0]!);
+          port.binary(parts[1]!);
+          restart(h);
+          port.binary(parts[2]!);
+        }
+        return {
+          chunks: h
+            .cere()
+            .chunks()
+            .map((c) => c.seq),
+          bad: h.logged("edge sent bad binary frame"),
+          requests: edge.camera().length
+        };
+      };
+      expect(outcome(2)).toEqual(outcome(1));
+      expect(outcome(2)).toEqual({ chunks: [5], bad: [], requests: 2 });
+    });
+
+    it("a version 2 connection that closes mid-chunk leaves no state behind", () => {
+      const h = build();
+      const { port } = asked(h, "c1", 2);
+      const parts = partsOf(keyFrame(5), 5);
+      port.binary(parts[0]!);
+      port.binary(parts[1]!);
+      port.close();
+      // The next connection takes the seat and is asked; its first chunk is its own.
+      const next = join(h, "c2", 2);
+      expect(next.edge.camera()).toHaveLength(1);
+      for (const part of partsOf(keyFrame(6), 5)) next.port.binary(part);
+      expect(
+        h
+          .cere()
+          .chunks()
+          .map((c) => c.seq)
+      ).toEqual([6]);
+      expect(h.logged("edge sent bad binary frame")).toHaveLength(0);
+    });
+  });
+
+  describe("a version 1 edge on a channel that knows version 2", () => {
+    it("is answered 1 and relays exactly the bytes the version 1 path always produced", () => {
+      const h = build();
+      const { port, edge } = asked(h, "c1", 1);
+      expect(edge.frames[0]).toMatchObject({ type: "meta", media: 1 });
+      const frames = [keyFrame(0), deltaFrame(1), deltaFrame(2, { fps: 12, bitrate: 600_000 })];
+      for (const frame of frames) port.binary(frame);
+      port.binary(audioFrame(7, 8));
+      // The cerebellum link's parts of each chunk, cut at the lane's slice bound, as before.
+      const expected = frames.flatMap((frame) => {
+        const decoded = decodeEdgeMediaFrame(frame);
+        if (!decoded.ok || decoded.kind !== "video") throw new Error("not a video frame");
+        return cutVideoChunk(decoded.chunk, TUNING.uplink.maxInflightBytes).map(hex);
+      });
+      expect(
+        h
+          .cere()
+          .binaries()
+          .filter((b) => b[0] === MEDIA_KIND_VIDEO)
+          .map(hex)
+      ).toEqual(expected);
+      expect(h.cere().binaries().map(hex)).toContain("010708");
+      expect(h.logged("edge sent bad binary frame")).toHaveLength(0);
+    });
+
+    it("breaks a part 0 marked last on the version 1 frame's reserved flag", () => {
+      const h = build();
+      const { port } = asked(h, "c1", 1);
+      // A delta frame's only part: the last-part flag is reserved on a version 1 frame.
+      port.binary(partsOf(deltaFrame(0), 1200)[0]!);
+      expect(h.cere().chunks()).toHaveLength(0);
+      expect(
+        h
+          .logged("edge sent bad binary frame")
+          .map((l) => [l.detail!.kind, l.detail!.rule, l.detail!.count])
+      ).toEqual([[MEDIA_KIND_VIDEO, "reserved_flag", 1]]);
+    });
+
+    // A known overlap of the two framings, and no detection is added for it: a part that is not
+    // the last and carries no rate block has the bytes of a version 1 delta frame whose payload
+    // begins with the part number.
+    it("takes a non-final rate-free delta part as a version 1 frame, the part number in its payload", () => {
+      const h = build();
+      const { port } = asked(h, "c1", 1);
+      const parts = partsOf(deltaFrame(0), 2);
+      expect(parts).toHaveLength(3);
+      port.binary(parts[1]!);
+      const chunks = h.cere().chunks();
+      expect(chunks.map((c) => [c.seq, c.key])).toEqual([[0, false]]);
+      // Part number 1 as a u32, then this part's two payload bytes.
+      expect(Array.from(chunks[0]!.payload)).toEqual([1, 0, 0, 0, ...DELTA_PAYLOAD.subarray(2, 4)]);
+      expect(h.logged("edge sent bad binary frame")).toHaveLength(0);
+    });
+
+    // One difference, kept: for a key frame without a start code, a version 1 frame logs
+    // `camera key frame without sps` first and reports `size` before `annex_b` when both are wrong.
+    // Version 2 does neither, as the reassembler drops the chunk before the channel judges it.
+    it("declines a key frame without a start code the same on both versions", () => {
+      const noStartCode = keyFrame(0, { payload: new Uint8Array([0x67, 66, 0, 31]) });
+      const [v1, v2] = ([1, 2] as const).map((media) => {
+        const h = build();
+        const { port, edge } = asked(h, "c1", media);
+        for (const message of media === 2 ? partsOf(noStartCode, 5) : [noStartCode])
+          port.binary(message);
+        return {
+          toEdge: edge.camera(),
+          declined: h.logged("camera declined for the edge: nonconforming"),
+          visionOff: h.bridge.visionOff(),
+          chunks: h.cere().chunks().length
+        };
+      });
+      expect(v2).toEqual(v1);
+      expect(v1!.declined).toEqual([
+        {
+          message: "camera declined for the edge: nonconforming",
+          detail: { conn: "c1", check: "annex_b" }
+        }
+      ]);
+      expect(v1!.chunks).toBe(0);
+    });
   });
 });

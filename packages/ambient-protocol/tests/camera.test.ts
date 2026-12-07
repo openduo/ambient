@@ -16,6 +16,7 @@ import {
   EDGE_VIDEO_HEADER_BYTES,
   LIVE_MAX_FRAME_BYTES,
   LIVE_MEDIA_PARAM,
+  LIVE_MEDIA_PARTS_VERSION,
   LIVE_MEDIA_VERSION,
   MEDIA_KIND_AUDIO,
   MEDIA_KIND_VIDEO,
@@ -83,7 +84,9 @@ const KEY_DECODED = decodedChunk(KEY);
 describe("constants", () => {
   it("are the values the wire fixes", () => {
     expect(LIVE_MEDIA_PARAM).toBe("media");
-    expect(LIVE_MEDIA_VERSION).toBe(1);
+    // Version 2 is the first whose video messages are parts; it is the highest this contract has.
+    expect(LIVE_MEDIA_PARTS_VERSION).toBe(2);
+    expect(LIVE_MEDIA_VERSION).toBe(2);
     expect([MEDIA_KIND_AUDIO, MEDIA_KIND_VIDEO]).toEqual([0x01, 0x02]);
     expect([VIDEO_FLAG_KEY, VIDEO_FLAG_RATE, VIDEO_FLAG_LAST_PART]).toEqual([0x01, 0x02, 0x04]);
     expect([EDGE_VIDEO_HEADER_BYTES, CERE_VIDEO_PART_HEADER_BYTES]).toEqual([14, 18]);

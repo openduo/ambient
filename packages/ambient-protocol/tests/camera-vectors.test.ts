@@ -5,14 +5,14 @@
  * The shared golden vectors of the camera transport, run through this package's helpers in both
  * directions: decoding each case's bytes gives its fields or its error, and encoding a valid
  * case's fields gives its bytes, except where a case is decode-only. Control cases run the JSON
- * validators.
+ * validators. Version 2 edge cases are sequences of parts, run through the same reassembler as the
+ * cerebellum link's.
  */
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
   LIVE_MAX_FRAME_BYTES,
-  MEDIA_KIND_AUDIO,
   MEDIA_KIND_VIDEO,
   VideoPartReassembler,
   cameraOffReasonOf,
@@ -55,16 +55,29 @@ type EdgeCase = {
   request_violation?: string | null;
 };
 
-type Step = { audio?: string; chunk?: ChunkFields; dropped?: string; discarded?: boolean };
+/**
+ * `request_violation` appears on version 2 edge steps only: on a chunk, the request rule it breaks
+ * or null; on a `key_not_annex_b` drop, `annex_b`.
+ */
+type Step = {
+  audio?: string;
+  chunk?: ChunkFields;
+  dropped?: string;
+  discarded?: boolean;
+  request_violation?: string | null;
+};
 
-type CereCase = {
+type PartsCase = {
   name: string;
-  link: "cerebellum";
   frames: string[];
   steps: Step[];
   slice_bytes?: number;
   max_chunk_bytes?: number;
 };
+
+type CereCase = PartsCase & { link: "cerebellum" };
+
+type EdgeV2Case = PartsCase & { link: "edge_v2" };
 
 type ControlCase = {
   name: string;
@@ -79,7 +92,7 @@ const vectors = JSON.parse(
 ) as {
   version: number;
   defaults: { max_chunk_bytes: number; capture: AmbientCameraCapture };
-  cases: (EdgeCase | CereCase | ControlCase)[];
+  cases: (EdgeCase | CereCase | EdgeV2Case | ControlCase)[];
 };
 
 const bytes = (hex: string) => new Uint8Array(Buffer.from(hex, "hex"));
@@ -112,7 +125,64 @@ function chunkOf(fields: ChunkFields): VideoChunk {
 
 const edgeCases = vectors.cases.filter((c): c is EdgeCase => c.link === "edge");
 const cereCases = vectors.cases.filter((c): c is CereCase => c.link === "cerebellum");
+const edgeV2Cases = vectors.cases.filter((c): c is EdgeV2Case => c.link === "edge_v2");
 const controlCases = vectors.cases.filter((c): c is ControlCase => c.link === "control");
+
+type Decoded = ReturnType<typeof decodeCereMediaFrame> | ReturnType<typeof decodeEdgeMediaFrame>;
+
+/**
+ * Run a case's frames in order, dispatching by byte 0 as a receiver does: video to one reassembler
+ * (bound `max_chunk_bytes`), audio and every other frame to `decodeOther`, dropped on its own and
+ * never touching the chunk in progress. Returns one outcome per frame, and the chunk each one
+ * completed, as the reassembler built it, in `chunks`.
+ */
+function runParts(
+  c: PartsCase,
+  decodeOther: (frame: Uint8Array) => Decoded,
+  chunks: (VideoChunk | undefined)[] = []
+): Step[] {
+  const parts = new VideoPartReassembler(c.max_chunk_bytes ?? vectors.defaults.max_chunk_bytes);
+  return c.frames.map((frameHex, index) => {
+    const frame = bytes(frameHex);
+    if (frame[0] === MEDIA_KIND_VIDEO) {
+      const step: VideoPartStep = parts.push(frame);
+      chunks[index] = step.chunk;
+      return {
+        ...(step.chunk ? { chunk: fieldsOf(step.chunk) } : {}),
+        ...(step.dropped ? { dropped: step.dropped } : {}),
+        ...(step.discarded ? { discarded: true } : {})
+      };
+    }
+    const decoded = decodeOther(frame);
+    if (!decoded.ok) return { dropped: decoded.error };
+    if (decoded.kind !== "audio") throw new Error("a frame that is not video decoded as video");
+    return { audio: hex(decoded.opus) };
+  });
+}
+
+/**
+ * Encode a valid case: every audio step re-encodes to its frame; every chunk cuts into the video
+ * frames that led to it since the last discard. Frames of no known kind are skipped.
+ */
+function expectEncodes(c: PartsCase): void {
+  if (c.slice_bytes === undefined) return;
+  let pending: string[] = [];
+  c.frames.forEach((frameHex, index) => {
+    const step = c.steps[index]!;
+    if (step.audio !== undefined) {
+      expect(hex(encodeAudioFrame(bytes(step.audio)))).toBe(frameHex);
+      return;
+    }
+    if (bytes(frameHex)[0] !== MEDIA_KIND_VIDEO) return;
+    if (step.discarded) pending = [];
+    pending.push(frameHex);
+    if (step.chunk) {
+      expect(cutVideoChunk(chunkOf(step.chunk), c.slice_bytes!).map(hex)).toEqual(pending);
+      pending = [];
+    }
+  });
+  expect(pending).toEqual([]);
+}
 
 /** The outcome of one control frame, in the vectors' terms. */
 function controlOutcome(c: ControlCase): ControlCase["expect"] {
@@ -181,50 +251,47 @@ describe("camera golden vectors", () => {
 
   describe("cerebellum link", () => {
     it.each(cereCases.map((c) => [c.name, c] as const))("%s", (_name, c) => {
-      const parts = new VideoPartReassembler(c.max_chunk_bytes ?? vectors.defaults.max_chunk_bytes);
-      // Dispatch by kind: audio to the audio decoder, video to the reassembler, anything else is
-      // dropped on its own and never touches the chunk in progress.
-      const steps: Step[] = c.frames.map((frameHex) => {
-        const frame = bytes(frameHex);
-        if (frame[0] === MEDIA_KIND_AUDIO) {
-          const decoded = decodeCereMediaFrame(frame);
-          if (!decoded.ok) return { dropped: decoded.error };
-          if (decoded.kind !== "audio") throw new Error("an audio kind decoded as video");
-          return { audio: hex(decoded.opus) };
-        }
-        if (frame[0] !== MEDIA_KIND_VIDEO) {
-          const decoded = decodeCereMediaFrame(frame);
-          if (decoded.ok) throw new Error("a frame of no known kind decoded");
-          return { dropped: decoded.error };
-        }
-        const step: VideoPartStep = parts.push(frame);
-        return {
-          ...(step.chunk ? { chunk: fieldsOf(step.chunk) } : {}),
-          ...(step.dropped ? { dropped: step.dropped } : {}),
-          ...(step.discarded ? { discarded: true } : {})
-        };
-      });
-      expect(steps).toEqual(c.steps);
+      expect(runParts(c, decodeCereMediaFrame)).toEqual(c.steps);
+      expectEncodes(c);
+    });
+  });
 
-      if (c.slice_bytes === undefined) return;
-      // Encode: every audio step re-encodes to its frame; every chunk cuts into the video frames
-      // that led to it since the last discard. Frames of no known kind are skipped.
-      let pending: string[] = [];
-      c.frames.forEach((frameHex, index) => {
-        const step = c.steps[index]!;
-        if (step.audio !== undefined) {
-          expect(hex(encodeAudioFrame(bytes(step.audio)))).toBe(frameHex);
-          return;
-        }
-        if (bytes(frameHex)[0] !== MEDIA_KIND_VIDEO) return;
-        if (step.discarded) pending = [];
-        pending.push(frameHex);
+  // Framing version 2 of the edge link: every video message is a part in the cerebellum link's
+  // format. The channel dispatches by kind, and runs audio and malformed frames through the edge
+  // decoder; video goes to the reassembler.
+  describe("edge link, framing version 2", () => {
+    it("has cases", () => {
+      expect(edgeV2Cases.length).toBeGreaterThan(0);
+    });
+
+    it.each(edgeV2Cases.map((c) => [c.name, c] as const))("%s", (_name, c) => {
+      const chunks: (VideoChunk | undefined)[] = [];
+      const steps = runParts(c, decodeEdgeMediaFrame, chunks);
+      // The reassembler reports what happened to the parts; the request rule is the channel's.
+      expect(steps).toEqual(
+        c.steps.map((step) => {
+          const copy = { ...step };
+          delete copy.request_violation;
+          return copy;
+        })
+      );
+      c.steps.forEach((step, index) => {
+        // A completed chunk states the request rule it breaks, null when it conforms; a key frame
+        // without a start code never completes, and is the request's `annex_b` rule.
         if (step.chunk) {
-          expect(cutVideoChunk(chunkOf(step.chunk), c.slice_bytes!).map(hex)).toEqual(pending);
-          pending = [];
+          expect(step.request_violation, "request_violation is required on a chunk").not.toBe(
+            undefined
+          );
+          expect(cameraRequestViolation(vectors.defaults.capture, chunks[index]!)).toBe(
+            step.request_violation
+          );
+        } else if (step.dropped === "key_not_annex_b") {
+          expect(step.request_violation, `step ${index}`).toBe("annex_b");
+        } else {
+          expect(step.request_violation, `step ${index}`).toBeUndefined();
         }
       });
-      expect(pending).toEqual([]);
+      expectEncodes(c);
     });
   });
 

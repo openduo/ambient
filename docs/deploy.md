@@ -518,16 +518,30 @@ counts as finished when its synthesis completes: no surface reports playback, so
 to the brain carries each cut answer's text but nothing about what was heard. The room page passes its own `?audio=` value through to `/live`.
 
 Whether a surface can send its camera is a second switch on the same URL, `media=<N>`: the highest
-camera framing version the surface speaks (this version knows 1). The value must be a positive
+camera framing version the surface speaks (this version knows 2). The value must be a positive
 integer; anything else closes the connection with 1008 `media must be a positive integer`. The
-channel answers on the connection's first `meta` with `media`, the version both ends use, and from
-then on every binary frame the surface sends starts with a kind byte (`0x01` audio, `0x02` camera).
-A surface that omits `media`, or a channel that does not answer it, keeps the older wire: one Opus
-packet per binary frame and no camera. Like `audio`, it is fixed for the connection's life. The room
-page offers it until a channel answers with an invalid value; then it closes and stops offering it
-until it is reloaded. The channel sends `camera` to the capture owner only while the
-cerebellum asks for the room's camera, and `/api/state` carries `vision_off` when that ask cannot be
-met (section 8).
+channel answers on the connection's first `meta` with `media`, the version both ends use (the lower
+of the offer and its own highest, so an offer of 3 is answered 2 and an offer of 1 stays 1; a
+surface sends the version it was answered), and from then on every binary frame the surface sends
+starts with a kind byte (`0x01` audio, `0x02` camera). A surface that omits `media`, or a channel
+that does not answer it, keeps the older wire: one Opus packet per binary frame and no camera. Like
+`audio`, it is fixed for the connection's life. The room page offers it until a channel answers
+with an invalid value; then it closes and stops offering it until it is reloaded. The channel sends
+`camera` to the capture owner only while the cerebellum asks for the room's camera, and
+`/api/state` carries `vision_off` when that ask cannot be met (section 8).
+
+The two versions differ in how a camera frame travels. Version 1 sends each frame (one H.264 access
+unit) as one binary message, so on a slow link a large frame holds every audio message behind it.
+Version 2 sends a frame as several messages, parts, with audio free to travel between them. Each
+part is a message of the form the channel uses toward the cerebellum: kind byte `0x02`, flags, `seq`
+and `at`, then a part number, with the flags repeated on every part, the decoder and rate configs
+on part 0 only, and the last part marked; a frame that fits one message is part 0, marked last. The
+surface chooses the part size. `max_frame_bytes` in the `camera` request is the bound of one binary
+message (a whole frame on version 1, one part on version 2), which the connection enforces by
+closing with 1009; on version 2 it also bounds the payload of a whole frame, and the channel drops a
+frame that exceeds it and a frame with a part missing or out of order. A dropped frame is logged as
+`edge sent bad binary frame` with its rule, the first time and then every 500th, and the
+cerebellum asks for a key frame at the gap. The room page speaks version 1 and offers `media=1`.
 
 The room page sends its camera from Chrome, Edge and Safari 18 or later. Firefox has no way to hand
 camera frames to a worker, so a Firefox page captures audio only and declines the camera with

@@ -19,7 +19,6 @@ import type {
   AmbientVoiceSource,
   CereDownlinkFrame,
   EdgeUplinkFrame,
-  MediaFrameError,
   MessageFailureReason,
   MessageReceipt,
   ReadyEvent
@@ -30,9 +29,11 @@ import {
   CAMERA_OFF_NONCONFORMING,
   EPOCH_SILENCE_MS,
   LIVE_MAX_FRAME_BYTES,
+  LIVE_MEDIA_PARTS_VERSION,
   LIVE_MEDIA_VERSION,
   MEDIA_KIND_AUDIO,
   MEDIA_KIND_VIDEO,
+  VideoPartReassembler,
   ambientSurfaceOf,
   cameraRequestViolation,
   decodeEdgeMediaFrame,
@@ -40,7 +41,8 @@ import {
   isEdgeUplinkFrame,
   shownRecordRow,
   spsProfileOf,
-  type VideoChunk
+  type VideoChunk,
+  type VideoPartError
 } from "@openduo/ambient-protocol";
 
 import {
@@ -300,6 +302,13 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
      * and every binary frame is then one Opus packet.
      */
     media?: number;
+    /**
+     * Reassembles the edge's video parts: present only when the confirmed framing version is
+     * `LIVE_MEDIA_PARTS_VERSION` or more, where every video message is a part. A version 1
+     * connection sends whole access units and has none. It is reset when the camera is turned off,
+     * so a part of a chunk cut off by the stop never joins a later chunk.
+     */
+    parts?: VideoPartReassembler;
     /** Binary frames from this connection dropped as malformed, for the log's rate limit. */
     badBinary: number;
   };
@@ -971,12 +980,15 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
 
   /** Tell a connection to stop its camera, with the reason when the channel declined for it. */
   function cameraOff(connId: string, reason?: string): void {
-    slots.get(connId)?.conn.send({
+    const slot = slots.get(connId);
+    slot?.conn.send({
       type: "camera",
       capture: null,
       max_frame_bytes: LIVE_MAX_FRAME_BYTES,
       ...(reason ? { reason } : {})
     });
+    // A chunk cut off by the stop never completes: its remaining parts are dropped unseen.
+    slot?.parts?.reset();
     // The queued video was asked under the request that ends here.
     cere?.dropCamera();
   }
@@ -1033,8 +1045,11 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
     return cameraOn?.conn === connId;
   }
 
-  /** `edge sent bad binary frame`, the first and then every `BINARY_DROP_LOG_EVERY`th. */
-  function badBinary(connId: string, kind: number | undefined, rule: MediaFrameError): void {
+  /**
+   * `edge sent bad binary frame`, the first and then every `BINARY_DROP_LOG_EVERY`th. `rule` is
+   * the rule a frame or a video part broke.
+   */
+  function badBinary(connId: string, kind: number | undefined, rule: VideoPartError): void {
     const slot = slots.get(connId);
     if (!slot) return;
     slot.badBinary += 1;
@@ -1070,6 +1085,25 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
       visionOffState = null;
     }
     relayVideo(chunk, on.capture);
+  }
+
+  /**
+   * One video part from the asked connection of framing version 2. The reassembler returns the
+   * chunk a part completes, which goes the way a version 1 frame's chunk goes; the drops are logged
+   * like any bad binary frame. A key frame without a start code is the request's `annex_b` rule,
+   * which a version 1 key frame breaks in `cameraRequestViolation`: it is declined the same way.
+   */
+  function onVideoPart(connId: string, parts: VideoPartReassembler, packet: Uint8Array): void {
+    const step = parts.push(packet);
+    // `step.discarded` is not an error: a chunk the edge abandoned for a new part 0 ends silently,
+    // as the protocol defines it. A malformed part 0 that cuts a chunk short is one drop, its own.
+    if (step.dropped === "key_not_annex_b") {
+      const on = cameraOn;
+      if (on) declineForEdge(on.conn, on.capture, "annex_b");
+    } else if (step.dropped) {
+      badBinary(connId, MEDIA_KIND_VIDEO, step.dropped);
+    }
+    if (step.chunk) onVideo(step.chunk);
   }
 
   /**
@@ -1191,7 +1225,11 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
         helloed: false,
         badBinary: 0,
         ...(options.audio !== undefined ? { audio: options.audio } : {}),
-        ...(media !== undefined ? { media } : {})
+        ...(media !== undefined ? { media } : {}),
+        // The channel bounds the reassembled chunk by the bound it asked the edge to keep.
+        ...(media !== undefined && media >= LIVE_MEDIA_PARTS_VERSION
+          ? { parts: new VideoPartReassembler(LIVE_MAX_FRAME_BYTES) }
+          : {})
       });
       // The first `meta` confirms media framing only when the edge offered it.
       socket.send({ type: "meta", conn: socket.id, ...(media !== undefined ? { media } : {}) });
@@ -1279,7 +1317,8 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
         },
 
         binary(packet: Uint8Array): void {
-          if (slots.get(socket.id)?.media === undefined) {
+          const slot = slots.get(socket.id);
+          if (slot?.media === undefined) {
             // No media framing: every binary frame is one Opus packet, as before. An empty one
             // is no packet: the cerebellum link's audio frame cannot carry it.
             if (packet.length === 0) {
@@ -1299,6 +1338,12 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
           }
           // Video from a connection not asked is dropped silently, before any decoding.
           if (packet[0] === MEDIA_KIND_VIDEO && !videoAskedOf(socket.id)) return;
+          // Framing version 2: every video message is a part, and only video touches the chunk in
+          // progress. Audio and the malformed frames below leave it alone.
+          if (packet[0] === MEDIA_KIND_VIDEO && slot.parts) {
+            onVideoPart(socket.id, slot.parts, packet);
+            return;
+          }
           // The rest: an empty frame, an unknown kind or an audio frame with no packet (logged),
           // or video from the asked connection, whose structural failures are logged too.
           const frame = decodeEdgeMediaFrame(packet);

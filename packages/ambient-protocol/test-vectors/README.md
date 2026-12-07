@@ -1,10 +1,13 @@
 # Camera transport test vectors
 
-`camera-v1.json` holds golden vectors for media framing version 1 (`media=1` on `/live`): the
-edge-to-channel binary frames, the channel-to-cerebellum binary parts, and the JSON control
-frames of the camera request and its answers. Every implementation of the framing (channel, web
-edge, cerebellum, native apps) should run all of them. This package runs them in
-`tests/camera-vectors.test.ts`.
+`camera-v1.json` holds golden vectors for media framing versions 1 and 2 (`media=1` and `media=2`
+on `/live`): the edge-to-channel binary frames of version 1, the edge-to-channel binary parts of
+version 2, the channel-to-cerebellum binary parts, and the JSON control frames of the camera
+request and its answers. Every implementation of the framing (channel, web edge, cerebellum,
+native apps) should run the vectors of the links and versions it speaks. This package runs them
+all in `tests/camera-vectors.test.ts`. The file keeps its name and its `version: 1`, the version
+of the file's format, not of the framing. The version 2 cases are additive: every version 1 case
+is as it was.
 
 Another repository that copies `camera-v1.json` pins it by the source commit it was copied from
 and the sha256 of the file.
@@ -15,15 +18,25 @@ and the sha256 of the file.
 { version: 1,
   defaults: { max_chunk_bytes,     // the reassembly bound when a case sets none
               capture },           // the camera request that request_violation is checked against
-  cases: [ edge case | cerebellum case | control case ] }
+  cases: [ edge case | edge_v2 case | cerebellum case | control case ] }
 ```
+
+Framing versions, in one place:
+
+- Version 1: each video access unit is one binary message, `"link": "edge"`.
+- Version 2: each video access unit is cut into parts, one binary message each, so audio can
+  travel between them. A version 2 message is a cerebellum-link part, `"link": "edge_v2"`. The
+  edge picks the part size.
+
+An edge that offers `media=1` gets version 1 from a channel that knows 2. A connection runs one
+version for its life: a version 2 connection carries no 14-byte video frame.
 
 All integers are little-endian on the wire. Bytes are lowercase hex. `at` values go up to
 2^53 - 1 and `seq` values up to 0xFFFFFFFF, so read them as 64-bit integers.
 
 ### Edge cases (`"link": "edge"`)
 
-One binary WebSocket message from a framed edge.
+One binary WebSocket message from an edge on framing version 1.
 
 | Field               | Meaning                                                                               |
 | ------------------- | ------------------------------------------------------------------------------------- |
@@ -101,6 +114,26 @@ When a `0x02` message counts as a part 0 that interrupts:
 - It is shorter than 18 bytes: it has no readable part number, so it is a plain malformed part,
   `dropped` only. The chunk in progress is gone either way.
 
+### Version 2 edge cases (`"link": "edge_v2"`)
+
+A sequence of binary messages on one `/live` connection of framing version 2, edge to channel.
+The fields, the dispatch by byte 0, the steps and the encode rule are those of the cerebellum
+cases: every video message is the cerebellum link's part (18-byte header, `key` and `rate` flags
+repeated on every part, `0x04` on the last part only, both config blocks on part 0 only). A frame
+that is not video, audio included, is decoded by itself and leaves the chunk in progress alone;
+audio may arrive between the parts of a chunk. A whole access unit is part 0 with `0x04`.
+
+Two things differ from the cerebellum link:
+
+- The part size is the edge's choice. `slice_bytes` is the cut a case was made with, nothing the
+  receiver relies on. The bound is on the reassembled chunk's payload: `max_chunk_bytes`, which is
+  `LIVE_MAX_FRAME_BYTES` by default, as on the cerebellum link.
+- The receiver judges a chunk against the camera request, as it does a version 1 frame. A step
+  carries `request_violation`: on a step with a `chunk`, the rule that chunk breaks against
+  `defaults.capture` or `null` (the rules of the edge cases); on a `key_not_annex_b` drop, `annex_b`.
+  The drop is that rule, not a bad frame: the receiver declines the edge's camera for it, exactly
+  as for a version 1 key frame without a start code. No other step carries the field.
+
 ### Control cases (`"link": "control"`)
 
 One JSON control frame as an edge receives it (`camera`, `meta`) or sends it
@@ -131,11 +164,12 @@ platform JSON parsers bridge `true` to 1, which would pass a bare "is it 1 or mo
 ## How to run them
 
 1. Decode: feed each edge case's bytes to the edge decoder and compare with `expect` or `error`.
-   Feed each cerebellum case's frames, in order, as above, and compare each outcome with its
-   step. Parse each control case's frame and compare with `expect`.
+   Feed each cerebellum and `edge_v2` case's frames, in order, as above, and compare each outcome
+   with its step (`edge_v2`: also the `request_violation` it states). Parse each control case's
+   frame and compare with `expect`.
 2. Encode, valid binary cases without `decode_only`: encode `expect` (edge) or each step
-   (cerebellum) and compare with the bytes. For a chunk, cut it with `slice_bytes`; its parts
-   must equal the `0x02` messages since the previous chunk or discard, with other messages
+   (cerebellum, `edge_v2`) and compare with the bytes. For a chunk, cut it with `slice_bytes`; its
+   parts must equal the `0x02` messages since the previous chunk or discard, with other messages
    skipped.
 
 ## JSON blocks: values, not text
@@ -176,10 +210,12 @@ of the contract.
 | `part_order`                             | Not the next part, or a part above 0 with no chunk in progress |
 | `part_mismatch`                          | `seq`, `at` or a flag differs from part 0                      |
 | `chunk_too_large`                        | The chunk's payload so far exceeds the bound                   |
-| `key_not_annex_b`                        | A completed key frame without a start code                     |
+| `key_not_annex_b`                        | A completed key frame without a start code (edge link: the     |
+|                                          | request rule `annex_b`)                                        |
 
 Field ranges: `width` and `height` are integers from 1 to 65535; `fps` and `bitrate` integers
 from 1 to 2^53 - 1; `view`, when present, a string.
 
 A message above `max_frame_bytes` on `/live` is not a vector: the WebSocket closes with 1009
-before any decoder sees it.
+before any decoder sees it. On version 1 that message is a whole video frame; on version 2 it is
+one part, and the chunk it belongs to is bounded by `max_frame_bytes` as well (`chunk_too_large`).

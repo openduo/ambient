@@ -2,11 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * Camera transport: the camera request and its answers (JSON), and the binary media framing of a
- * `/live` connection opened with `media=1` and of the channel-to-cerebellum uplink.
+ * `/live` connection opened with `media=<N>` and of the channel-to-cerebellum uplink.
  *
  * Every binary frame on a framed link starts with a kind byte: `MEDIA_KIND_AUDIO` is one Opus
  * packet, `MEDIA_KIND_VIDEO` one H.264 Annex B access unit behind a header. All integers are
  * little-endian. Downlink binary is unchanged: one Opus packet per frame, no kind byte.
+ *
+ * Framing version 1 sends each access unit as one video message (`decodeEdgeMediaFrame`). Version 2
+ * sends it as parts, so audio can travel between them: every video message is a part in the
+ * cerebellum link's format (`decodeCereMediaFrame`, `VideoPartReassembler`), a whole access unit
+ * being part 0 with `VIDEO_FLAG_LAST_PART`. The two never mix on one connection. The edge picks
+ * its part size; the receiver bounds only the reassembled chunk, so a chunk's heap grows with its
+ * number of parts (1 MiB in 1-byte parts holds about 194 MB), which only an authenticated edge
+ * that is asked for video can cause.
  *
  * Decoders return a typed result or the name of the rule a frame breaks; what a receiver does with
  * a broken frame (drop or decline) is its own decision.
@@ -37,8 +45,13 @@ function isIntegerUpTo(value, max) {
 // ── Camera request (JSON) ────────────────────────────────────────────────────────────────────────
 /**
  * The bound on one message the channel accepts on `/live`, text or binary. A larger message closes
- * the connection (WebSocket 1009). A camera request carries it as `max_frame_bytes`; it counts the
- * whole binary video message: kind byte, header, both configs and payload.
+ * the connection (WebSocket 1009). A camera request carries it as `max_frame_bytes`.
+ *
+ * - Framing version 1: it counts the whole binary video message (kind byte, header, both configs
+ *   and payload), which is one access unit.
+ * - Framing version 2: it bounds each message, a part, the same way, and the receiver bounds the
+ *   reassembled chunk's payload by it as well (`VideoPartReassembler`). An edge may cut parts
+ *   far below it; a chunk whose payload exceeds it is dropped.
  */
 export const LIVE_MAX_FRAME_BYTES = 1 << 20;
 /**
@@ -138,14 +151,20 @@ export const BINARY_DROP_LOG_EVERY = 500;
 /** Kind byte of a framed binary frame. `0x00` is unused, so a zeroed buffer never parses. */
 export const MEDIA_KIND_AUDIO = 0x01;
 export const MEDIA_KIND_VIDEO = 0x02;
-/** Video flags, on the edge frame and on every part of the cerebellum link. */
+/**
+ * Video flags, on a version 1 edge frame and on every part: the cerebellum link's and a version 2
+ * edge link's.
+ */
 export const VIDEO_FLAG_KEY = 0x01;
 export const VIDEO_FLAG_RATE = 0x02;
-/** Cerebellum link only: the last part of a chunk. */
+/** Parts only (the cerebellum link, a version 2 edge link): the last part of a chunk. */
 export const VIDEO_FLAG_LAST_PART = 0x04;
-/** kind (1) + flags (1) + seq (4) + at (8). */
+/** kind (1) + flags (1) + seq (4) + at (8): the header of a version 1 edge video frame. */
 export const EDGE_VIDEO_HEADER_BYTES = 14;
-/** The edge header + part (4). */
+/**
+ * The edge header + part (4): the header of every part, on the cerebellum link and on a version 2
+ * edge link.
+ */
 export const CERE_VIDEO_PART_HEADER_BYTES = 18;
 /** `at` is u64 on the wire and at most 2^53 − 1, so it is exact as a JavaScript number. */
 export const VIDEO_AT_MAX = Number.MAX_SAFE_INTEGER;
@@ -228,9 +247,10 @@ function decodeAudio(bytes) {
     return { ok: true, kind: "audio", opus: new Uint8Array(bytes.subarray(1)) };
 }
 /**
- * Decode one binary frame of a framed `/live` connection (edge to channel). Payload and block
- * bytes are copies. The Annex B start code of a key frame is not checked here: on this link it is
- * part of the request (`startsWithStartCode`).
+ * Decode one binary frame of a framing version 1 `/live` connection (edge to channel). Payload and
+ * block bytes are copies. The Annex B start code of a key frame is not checked here: on this link
+ * it is part of the request (`startsWithStartCode`). On a version 2 connection this decodes the
+ * audio and malformed frames only; a video frame there is a part (`VideoPartReassembler`).
  */
 export function decodeEdgeMediaFrame(bytes) {
     if (bytes.length === 0)
@@ -407,8 +427,9 @@ export function cutVideoChunk(chunk, maxSliceBytes) {
     return parts;
 }
 /**
- * Decode one binary frame of the channel-to-cerebellum uplink. A video part is checked on its own;
- * the rules between parts are `VideoPartReassembler`'s.
+ * Decode one binary frame of the channel-to-cerebellum uplink, or of a framing version 2 `/live`
+ * connection, whose video is the same parts. A video part is checked on its own; the rules between
+ * parts are `VideoPartReassembler`'s.
  */
 export function decodeCereMediaFrame(bytes) {
     if (bytes.length === 0)
@@ -459,9 +480,10 @@ export function decodeCereMediaFrame(bytes) {
     return { ok: true, kind: "video", part };
 }
 /**
- * Reassembles cerebellum-link video parts into chunks. Pure state, no I/O: one per connection.
- * A malformed part drops the chunk in progress, and every later part until the next part 0 is
- * refused as `part_order`, since no chunk is in progress.
+ * Reassembles video parts into chunks: the cerebellum link's, and a framing version 2 edge link's,
+ * which is the same format. Pure state, no I/O: one per connection. A malformed part drops the
+ * chunk in progress, and every later part until the next part 0 is refused as `part_order`, since
+ * no chunk is in progress.
  */
 export class VideoPartReassembler {
     maxChunkBytes;

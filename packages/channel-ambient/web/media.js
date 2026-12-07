@@ -12,15 +12,20 @@
  * `media`.
  *
  * The framing itself is the protocol's own module, vendored as built (`vendor/ambient-camera.js`).
- * The marker's name, version and reading live in the protocol's `index.ts`, which the page cannot
- * load, so they are restated here; `tests/web-media.test.ts` pins them to the protocol's values.
+ * The marker's name and reading live in the protocol's `index.ts`, which the page cannot load, so
+ * they are restated here; `tests/web-media.test.ts` pins them to the protocol's values. The page's
+ * framing version is its own: it sends each access unit as one video message (version 1) and never
+ * offers a higher one, whatever the protocol's highest version is.
  */
 import { encodeAudioFrame } from "./vendor/ambient-camera.js";
 
 /** The `/live` query parameter that offers media framing (protocol `LIVE_MEDIA_PARAM`). */
 export const LIVE_MEDIA_PARAM = "media";
 
-/** The highest framing version this page speaks (protocol `LIVE_MEDIA_VERSION`). */
+/**
+ * The highest framing version this page speaks. Not the protocol's `LIVE_MEDIA_VERSION`: version 2
+ * sends video as parts, which the page does not do, so it keeps offering 1.
+ */
 export const LIVE_MEDIA_VERSION = 1;
 
 /**

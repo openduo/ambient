@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "spec": "camera transport wire, media framing version 1",
+  "spec": "camera transport wire, media framing versions 1 and 2",
   "defaults": {
     "max_chunk_bytes": 1048576,
     "capture": {
@@ -2372,6 +2372,439 @@
       "expect": {
         "outcome": "unframed"
       }
+    },
+    {
+      "name": "key frame in one part",
+      "link": "edge_v2",
+      "frames": [
+        "0207000000000054623f9a010000000000002b007b227769647468223a313238302c22686569676874223a3732302c2276696577223a22666163696e67227d1c007b22667073223a32352c2262697472617465223a313230303030307d000000016742c01f8c8d400000000168ce3c800000000165888400330a"
+      ],
+      "steps": [
+        {
+          "chunk": {
+            "key": true,
+            "seq": 0,
+            "at": 1762000000000,
+            "config": {
+              "width": 1280,
+              "height": 720,
+              "view": "facing"
+            },
+            "config_json": "{\"width\":1280,\"height\":720,\"view\":\"facing\"}",
+            "rate": {
+              "fps": 25,
+              "bitrate": 1200000
+            },
+            "rate_json": "{\"fps\":25,\"bitrate\":1200000}",
+            "payload": "000000016742c01f8c8d400000000168ce3c800000000165888400330a"
+          },
+          "request_violation": null
+        }
+      ],
+      "slice_bytes": 1200
+    },
+    {
+      "name": "delta frame in one part",
+      "link": "edge_v2",
+      "frames": ["0204010000000054623f9a0100000000000000000001419a0204"],
+      "steps": [
+        {
+          "chunk": {
+            "key": false,
+            "seq": 1,
+            "at": 1762000000000,
+            "payload": "00000001419a0204"
+          },
+          "request_violation": null
+        }
+      ],
+      "slice_bytes": 1200
+    },
+    {
+      "name": "delta frame with a rate config in one part",
+      "link": "edge_v2",
+      "frames": [
+        "0206020000000054623f9a010000000000001b007b22667073223a31322c2262697472617465223a3630303030307d00000001419a0204"
+      ],
+      "steps": [
+        {
+          "chunk": {
+            "key": false,
+            "seq": 2,
+            "at": 1762000000000,
+            "rate": {
+              "fps": 12,
+              "bitrate": 600000
+            },
+            "rate_json": "{\"fps\":12,\"bitrate\":600000}",
+            "payload": "00000001419a0204"
+          },
+          "request_violation": null
+        }
+      ],
+      "slice_bytes": 1200
+    },
+    {
+      "name": "key frame in four parts",
+      "link": "edge_v2",
+      "frames": [
+        "0203030000000054623f9a010000000000002b007b227769647468223a313238302c22686569676874223a3732302c2276696577223a22666163696e67227d1c007b22667073223a32352c2262697472617465223a313230303030307d000000016742c01f",
+        "0203030000000054623f9a010000010000008c8d400000000168",
+        "0203030000000054623f9a01000002000000ce3c800000000165",
+        "0207030000000054623f9a01000003000000888400330a"
+      ],
+      "steps": [
+        {},
+        {},
+        {},
+        {
+          "chunk": {
+            "key": true,
+            "seq": 3,
+            "at": 1762000000000,
+            "config": {
+              "width": 1280,
+              "height": 720,
+              "view": "facing"
+            },
+            "config_json": "{\"width\":1280,\"height\":720,\"view\":\"facing\"}",
+            "rate": {
+              "fps": 25,
+              "bitrate": 1200000
+            },
+            "rate_json": "{\"fps\":25,\"bitrate\":1200000}",
+            "payload": "000000016742c01f8c8d400000000168ce3c800000000165888400330a"
+          },
+          "request_violation": null
+        }
+      ],
+      "slice_bytes": 8
+    },
+    {
+      "name": "delta frame with a rate config, seq 0xFFFFFFFF, at 2^53 - 1, in parts",
+      "link": "edge_v2",
+      "frames": [
+        "0202ffffffffffffffffffff1f00000000001b007b22667073223a31322c2262697472617465223a3630303030307d000000",
+        "0202ffffffffffffffffffff1f000100000001419a",
+        "0206ffffffffffffffffffff1f00020000000204"
+      ],
+      "steps": [
+        {},
+        {},
+        {
+          "chunk": {
+            "key": false,
+            "seq": 4294967295,
+            "at": 9007199254740991,
+            "rate": {
+              "fps": 12,
+              "bitrate": 600000
+            },
+            "rate_json": "{\"fps\":12,\"bitrate\":600000}",
+            "payload": "00000001419a0204"
+          },
+          "request_violation": null
+        }
+      ],
+      "slice_bytes": 3
+    },
+    {
+      "name": "key frame in parts with audio between them",
+      "link": "edge_v2",
+      "frames": [
+        "0203040000000054623f9a010000000000002b007b227769647468223a313238302c22686569676874223a3732302c2276696577223a22666163696e67227d1c007b22667073223a32352c2262697472617465223a313230303030307d000000016742c01f8c8d400000",
+        "01fcfffe",
+        "0203040000000054623f9a01000001000000000168ce3c8000000001658884",
+        "017801",
+        "0207040000000054623f9a0100000200000000330a"
+      ],
+      "steps": [
+        {},
+        {
+          "audio": "fcfffe"
+        },
+        {},
+        {
+          "audio": "7801"
+        },
+        {
+          "chunk": {
+            "key": true,
+            "seq": 4,
+            "at": 1762000000000,
+            "config": {
+              "width": 1280,
+              "height": 720,
+              "view": "facing"
+            },
+            "config_json": "{\"width\":1280,\"height\":720,\"view\":\"facing\"}",
+            "rate": {
+              "fps": 25,
+              "bitrate": 1200000
+            },
+            "rate_json": "{\"fps\":25,\"bitrate\":1200000}",
+            "payload": "000000016742c01f8c8d400000000168ce3c800000000165888400330a"
+          },
+          "request_violation": null
+        }
+      ],
+      "slice_bytes": 13
+    },
+    {
+      "name": "one-byte audio and an unknown kind between the parts of a chunk",
+      "link": "edge_v2",
+      "frames": [
+        "0200050000000054623f9a01000000000000000000",
+        "01",
+        "03aa",
+        "0200050000000054623f9a0100000100000001419a",
+        "0204050000000054623f9a010000020000000204"
+      ],
+      "steps": [
+        {},
+        {
+          "dropped": "audio_empty"
+        },
+        {
+          "dropped": "unknown_kind"
+        },
+        {},
+        {
+          "chunk": {
+            "key": false,
+            "seq": 5,
+            "at": 1762000000000,
+            "payload": "00000001419a0204"
+          },
+          "request_violation": null
+        }
+      ],
+      "slice_bytes": 3
+    },
+    {
+      "name": "a lost part drops the chunk, and a later key frame resumes",
+      "link": "edge_v2",
+      "frames": [
+        "0203060000000054623f9a010000000000002b007b227769647468223a313238302c22686569676874223a3732302c2276696577223a22666163696e67227d1c007b22667073223a32352c2262697472617465223a313230303030307d000000016742c01f",
+        "0203060000000054623f9a010000010000008c8d400000000168",
+        "0207060000000054623f9a01000003000000888400330a",
+        "0207070000000054623f9a010000000000002b007b227769647468223a313238302c22686569676874223a3732302c2276696577223a22666163696e67227d1c007b22667073223a32352c2262697472617465223a313230303030307d000000016742c01f8c8d400000000168ce3c800000000165888400330a"
+      ],
+      "steps": [
+        {},
+        {},
+        {
+          "dropped": "part_order"
+        },
+        {
+          "chunk": {
+            "key": true,
+            "seq": 7,
+            "at": 1762000000000,
+            "config": {
+              "width": 1280,
+              "height": 720,
+              "view": "facing"
+            },
+            "config_json": "{\"width\":1280,\"height\":720,\"view\":\"facing\"}",
+            "rate": {
+              "fps": 25,
+              "bitrate": 1200000
+            },
+            "rate_json": "{\"fps\":25,\"bitrate\":1200000}",
+            "payload": "000000016742c01f8c8d400000000168ce3c800000000165888400330a"
+          },
+          "request_violation": null
+        }
+      ]
+    },
+    {
+      "name": "parts out of order drop the chunk and every part after it",
+      "link": "edge_v2",
+      "frames": [
+        "0203080000000054623f9a010000000000002b007b227769647468223a313238302c22686569676874223a3732302c2276696577223a22666163696e67227d1c007b22667073223a32352c2262697472617465223a313230303030307d000000016742c01f",
+        "0203080000000054623f9a01000002000000ce3c800000000165",
+        "0203080000000054623f9a010000010000008c8d400000000168",
+        "0207080000000054623f9a01000003000000888400330a",
+        "0204090000000054623f9a0100000000000000000001419a0204"
+      ],
+      "steps": [
+        {},
+        {
+          "dropped": "part_order"
+        },
+        {
+          "dropped": "part_order"
+        },
+        {
+          "dropped": "part_order"
+        },
+        {
+          "chunk": {
+            "key": false,
+            "seq": 9,
+            "at": 1762000000000,
+            "payload": "00000001419a0204"
+          },
+          "request_violation": null
+        }
+      ]
+    },
+    {
+      "name": "a part 0 interrupts a chunk",
+      "link": "edge_v2",
+      "frames": [
+        "02030a0000000054623f9a010000000000002b007b227769647468223a313238302c22686569676874223a3732302c2276696577223a22666163696e67227d1c007b22667073223a32352c2262697472617465223a313230303030307d000000016742c01f",
+        "02030a0000000054623f9a010000010000008c8d400000000168",
+        "02040b0000000054623f9a0100000000000000000001419a0204"
+      ],
+      "steps": [
+        {},
+        {},
+        {
+          "chunk": {
+            "key": false,
+            "seq": 11,
+            "at": 1762000000000,
+            "payload": "00000001419a0204"
+          },
+          "discarded": true,
+          "request_violation": null
+        }
+      ],
+      "slice_bytes": 1200
+    },
+    {
+      "name": "a part above 0 with no chunk in progress",
+      "link": "edge_v2",
+      "frames": ["02030c0000000054623f9a010000010000008c8d400000000168"],
+      "steps": [
+        {
+          "dropped": "part_order"
+        }
+      ]
+    },
+    {
+      "name": "a part repeats seq differently",
+      "link": "edge_v2",
+      "frames": [
+        "02000d0000000054623f9a01000000000000000000",
+        "02000e0000000054623f9a0100000100000001419a"
+      ],
+      "steps": [
+        {},
+        {
+          "dropped": "part_mismatch"
+        }
+      ]
+    },
+    {
+      "name": "chunk payload above the bound",
+      "link": "edge_v2",
+      "frames": [
+        "02000f0000000054623f9a0100000000000000000001",
+        "02040f0000000054623f9a01000001000000419a0204"
+      ],
+      "steps": [
+        {},
+        {
+          "dropped": "chunk_too_large"
+        }
+      ],
+      "max_chunk_bytes": 7
+    },
+    {
+      "name": "chunk payload at the bound",
+      "link": "edge_v2",
+      "frames": [
+        "02000f0000000054623f9a0100000000000000000001",
+        "02040f0000000054623f9a01000001000000419a0204"
+      ],
+      "steps": [
+        {},
+        {
+          "chunk": {
+            "key": false,
+            "seq": 15,
+            "at": 1762000000000,
+            "payload": "00000001419a0204"
+          },
+          "request_violation": null
+        }
+      ],
+      "slice_bytes": 4,
+      "max_chunk_bytes": 8
+    },
+    {
+      "name": "key frame at another size, in two parts",
+      "link": "edge_v2",
+      "frames": [
+        "0203100000000054623f9a010000000000001a007b227769647468223a3634302c22686569676874223a3438307d1c007b22667073223a32352c2262697472617465223a313230303030307d000000016742c01f8c8d400000000168ce3c8000",
+        "0207100000000054623f9a0100000100000000000165888400330a"
+      ],
+      "steps": [
+        {},
+        {
+          "chunk": {
+            "key": true,
+            "seq": 16,
+            "at": 1762000000000,
+            "config": {
+              "width": 640,
+              "height": 480
+            },
+            "config_json": "{\"width\":640,\"height\":480}",
+            "rate": {
+              "fps": 25,
+              "bitrate": 1200000
+            },
+            "rate_json": "{\"fps\":25,\"bitrate\":1200000}",
+            "payload": "000000016742c01f8c8d400000000168ce3c800000000165888400330a"
+          },
+          "request_violation": "size"
+        }
+      ],
+      "slice_bytes": 20
+    },
+    {
+      "name": "key frame without a start code",
+      "link": "edge_v2",
+      "frames": [
+        "0203110000000054623f9a010000000000002b007b227769647468223a313238302c22686569676874223a3732302c2276696577223a22666163696e67227d1c007b22667073223a32352c2262697472617465223a313230303030307d65888400",
+        "0207110000000054623f9a01000001000000330a"
+      ],
+      "steps": [
+        {},
+        {
+          "dropped": "key_not_annex_b",
+          "request_violation": "annex_b"
+        }
+      ]
+    },
+    {
+      "name": "key frame without a start code, in one part",
+      "link": "edge_v2",
+      "frames": [
+        "0207120000000054623f9a010000000000002b007b227769647468223a313238302c22686569676874223a3732302c2276696577223a22666163696e67227d1c007b22667073223a32352c2262697472617465223a313230303030307d65888400330a"
+      ],
+      "steps": [
+        {
+          "dropped": "key_not_annex_b",
+          "request_violation": "annex_b"
+        }
+      ]
+    },
+    {
+      "name": "key frame part 0 without the rate flag",
+      "link": "edge_v2",
+      "frames": [
+        "0205130000000054623f9a010000000000002b007b227769647468223a313238302c22686569676874223a3732302c2276696577223a22666163696e67227d1c007b22667073223a32352c2262697472617465223a313230303030307d000000016742c01f8c8d400000000168ce3c800000000165888400330a"
+      ],
+      "steps": [
+        {
+          "dropped": "key_without_rate"
+        }
+      ]
     }
   ]
 }
