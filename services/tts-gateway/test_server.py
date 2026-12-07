@@ -1589,6 +1589,372 @@ class ContextTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out, [None])
 
 
+class ReadOutHoldTest(unittest.IsolatedAsyncioTestCase):
+    """TTSGW_PIECE_HOLD_CHARS: a short piece is held until it ends; a take past its bound is
+    dropped unheard and the piece goes once more; a second such take drops the piece."""
+    # 1 ms per char + 10 ms: a 2-char piece may have 12 ms = 192 samples; it has 30.
+    BOUND = (1.0, 10.0)
+    # ContextTest's fixtures, without its tests.
+    _connect, go, texts = ContextTest._connect, ContextTest.go, staticmethod(ContextTest.texts)
+
+    def setUp(self):
+        ContextTest.setUp(self)
+        self.logged = []
+        for patch in (mock.patch.object(server, "PIECE_CUT", "on"),
+                      mock.patch.object(server, "PIECE_HOLD_CHARS", 3),
+                      mock.patch.object(server, "log", lambda msg, **f: self.logged.append((msg, f)))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def reading(self, word, takes):
+        """A fake drama-3 that reads out (10,000 samples per char) the first `takes` sessions
+        whose text contains `word`; every other sentence is 10 samples per char."""
+        test, seen = self, []
+
+        class ReadOut(LengthSocket):
+            async def _events(self):
+                assert self.sent and self.sent[-1]["type"] == "input.done"
+                for sentence in omni_pieces(self.received_text()):
+                    long = word in sentence and len(seen) < takes
+                    if word in sentence:
+                        seen.append(1)
+                    yield json.dumps({"type": "audio.start", "sentence_text": sentence, "sample_rate": RATE})
+                    yield b"\1\0" * (10000 if long else 10) * len(sentence)
+                    yield json.dumps({"type": "audio.done"})
+                yield json.dumps({"type": "session.done"})
+
+        async def connect(url, **kw):
+            return ReadOut(test.sessions)
+        return mock.patch.object(server, "connect", connect)
+
+    def scripted(self, plan):
+        """A fake drama-3 whose n-th session (in connect order, from the task's open) behaves as
+        plan[n]: "readout" (10,000 samples per char), "error" (an error event before audio),
+        "hang" (audio.start and a little audio, then nothing), "hang-open" (connect never
+        returns); any other session is 10 samples per char. Sets self.hanging when it hangs."""
+        test = self
+        self.hanging = asyncio.Event()
+
+        class Script(LengthSocket):
+            def __init__(self, sessions):
+                self.mode, self.closed = plan.get(len(sessions)), False
+                super().__init__(sessions)
+
+            async def close(self):
+                self.closed = True
+
+            async def _events(self):
+                assert self.sent and self.sent[-1]["type"] == "input.done"
+                if self.mode == "error":
+                    yield json.dumps({"type": "error", "message": "boom"})
+                    return
+                for sentence in omni_pieces(self.received_text()):
+                    yield json.dumps({"type": "audio.start", "sentence_text": sentence, "sample_rate": RATE})
+                    if self.mode == "hang":
+                        yield b"\1\0" * 5
+                        test.hanging.set()
+                        await asyncio.Event().wait()
+                    yield b"\1\0" * (10000 if self.mode == "readout" else 10) * len(sentence)
+                    yield json.dumps({"type": "audio.done"})
+                yield json.dumps({"type": "session.done"})
+
+        async def connect(url, **kw):
+            if plan.get(len(test.sessions)) == "hang-open":
+                test.hanging.set()
+                await asyncio.Event().wait()
+            return Script(test.sessions)
+        return mock.patch.object(server, "connect", connect)
+
+    async def started(self, text):
+        """A task whose upstream is consuming `text` (ended) in the background: (task, out, pump)."""
+        self.sessions = []
+        task = server.Task(None, "task-1", None, {"sample_rate": RATE, "voice": "duoduo"})
+        task.upstream = server.ContextUpstream(task)
+        await task.upstream.open()
+        task.upstream.bound = self.BOUND
+        out = []
+
+        async def consume():
+            async for item in task.upstream.pcm():
+                out.append(item)
+
+        pump = asyncio.ensure_future(consume())
+        await task.text(text)
+        await task.upstream.end()
+        return task, out, pump
+
+    async def served(self, tasks):
+        """Runs handle() over one connection with the tasks [(task id, text)], piece context and
+        the cut on, the real Ogg writer and a stand-in encoder (one 3-byte packet per whole 60 ms
+        frame; `final` pads a partial frame as Opus does). Returns [(task id, event or b"audio")]."""
+
+        class Encoder:
+            def __init__(self, rate, bitrate):
+                self.lookahead, self.frame, self.pending = 0, rate * server.FRAME_MS // 1000, b""
+
+            def encode(self, pcm, final=False):
+                data, step = self.pending + pcm, 2 * self.frame
+                if final and len(data) % step:
+                    data += b"\0" * (step - len(data) % step)
+                n = len(data) // step
+                self.pending = data[n * step:]
+                return [b"\xfc\0\0"] * n
+
+            def close(self):
+                pass
+
+        class Client:
+            def __init__(self, messages):
+                self.incoming, self.out = messages, []
+                self.state = types.SimpleNamespace(name="OPEN")
+
+            def __aiter__(self):
+                return self._messages()
+
+            async def _messages(self):
+                for m in self.incoming:
+                    yield json.dumps(m)
+
+            async def send(self, data):
+                if isinstance(data, str):
+                    h = json.loads(data)["header"]
+                    self.out.append((h["task_id"], h["event"]))
+                else:
+                    self.out.append((self.out[-1][0], data))
+
+        def msg(action, task, payload=None):
+            return {"header": {"action": action, "task_id": task}, "payload": payload or {}}
+
+        params = {"parameters": {"format": "opus", "sample_rate": RATE, "bit_rate": 32, "voice": "duoduo"}}
+        messages = []
+        for tid, text in tasks:
+            messages += [msg("run-task", tid, params), msg("continue-task", tid, {"input": {"text": text}}),
+                         msg("finish-task", tid)]
+        client = Client(messages)
+        with mock.patch.object(server, "PIECE_CONTEXT", "on"), \
+                mock.patch.object(server, "OpusEncoder", Encoder), \
+                mock.patch.object(server, "piece_bound", lambda voice: self.BOUND):
+            await server.handle(client)
+        return client.out
+
+    @staticmethod
+    def ogg(data):
+        """(flags, packets) per Ogg page of `data`."""
+        pages, i = [], 0
+        while i < len(data):
+            assert data[i:i + 4] == b"OggS"
+            flags, n = data[i + 5], data[i + 26]
+            lacing, at, size, packets = data[i + 27:i + 27 + n], i + 27 + n, 0, []
+            for lace in lacing:
+                size += lace
+                if lace < 255:
+                    packets.append(data[at:at + size])
+                    at, size = at + size, 0
+            pages.append((flags, packets))
+            i = i + 27 + n + sum(lacing)
+        return pages
+
+    @staticmethod
+    def audio(out):
+        return sum(len(i) // 2 for i in out if isinstance(i, bytes))
+
+    @staticmethod
+    def marks(out):
+        return [i for i in out if isinstance(i, tuple)]
+
+    def msgs(self):
+        return [m for m, _ in self.logged if m in ("piece held over bound", "piece cut", "piece over bound",
+                                                   "piece dropped: over bound on every take")]
+
+    async def test_a_task_whose_every_piece_is_dropped_ends_as_one_silent_frame(self):
+        with self.reading("再见", 4):
+            out = await self.served([("a", "再见。再见。")])
+        self.assertEqual([e for _, e in out if isinstance(e, str)], ["task-started", "task-finished"])
+        pages = self.ogg(b"".join(e for _, e in out if isinstance(e, bytes)))
+        self.assertTrue(pages[0][1][0].startswith(b"OpusHead"))
+        self.assertTrue(pages[1][1][0].startswith(b"OpusTags"))
+        self.assertEqual(sum(len(p) for _, p in pages[2:]), 1)  # one 60 ms frame of silence
+        self.assertTrue(pages[-1][0] & 0x04)  # EOS
+        self.assertEqual(self.msgs().count("piece dropped: over bound on every take"), 2)
+        done = [f for m, f in self.logged if m == "task done"]
+        self.assertEqual(done[0]["audio_ms"], server.FRAME_MS)
+
+    async def test_a_dropped_only_piece_then_a_later_task_on_the_same_connection(self):
+        with self.reading("再见", 2):
+            out = await self.served([("a", "再见。"), ("b", "好的。")])
+        events = [(t, e) for t, e in out if isinstance(e, str)]
+        self.assertEqual(events, [("a", "task-started"), ("a", "task-finished"),
+                                  ("b", "task-started"), ("b", "sentence-end"), ("b", "task-finished")])
+        for tid in ("a", "b"):
+            pages = self.ogg(b"".join(e for t, e in out if t == tid and isinstance(e, bytes)))
+            self.assertTrue(pages[0][1][0].startswith(b"OpusHead"), tid)
+            self.assertTrue(pages[-1][0] & 0x04, tid)
+        self.assertEqual(sum(len(p) for _, p in self.ogg(b"".join(
+            e for t, e in out if t == "a" and isinstance(e, bytes)))[2:]), 1)
+        self.assertEqual(server.STATE["tasks"], 0)
+
+    async def test_a_task_with_audio_and_a_dropped_piece_gets_no_extra_frame(self):
+        with self.reading("再见", 2):
+            out = await self.served([("a", "好的。再见。")])
+        self.assertNotIn("task-failed", [e for _, e in out])
+        done = [f for m, f in self.logged if m == "task done"]
+        # 3 chars x 10 samples at 16 kHz is under one frame: final pads it to one packet, no more.
+        self.assertEqual(done[0]["audio_ms"], 1)
+        pages = self.ogg(b"".join(e for _, e in out if isinstance(e, bytes)))
+        self.assertEqual(sum(len(p) for _, p in pages[2:]), 1)
+
+    async def test_a_dropped_middle_piece_is_inside_the_next_cumulative_mark(self):
+        with self.reading("再见", 2):
+            out, task = await self.go(server.ContextUpstream, ["好的。再见。还有。"], bound=self.BOUND)
+        self.assertEqual(self.audio(out), 10 * len("好的。") + 10 * len("还有。"))
+        # The second mark ends at the end of 还有, text_end 9: it covers 再见。, which was not heard.
+        self.assertEqual(self.marks(out), [(30, 3), (60, 9)])
+        self.assertEqual(task.upstream.dropped_pieces, 1)
+        self.assertEqual(task.upstream.pieces, 2)
+        # 再见 carried the anchor on both takes, but none of it went out; 还有 carried it.
+        self.assertEqual(task.upstream.context_pieces, 1)
+
+    async def test_a_trailing_dropped_piece_is_left_out_of_the_marks(self):
+        with self.reading("再见", 2):
+            out, task = await self.go(server.ContextUpstream, ["好的。再见。"], bound=self.BOUND)
+        self.assertEqual(self.marks(out), [(30, 3)])
+        self.assertEqual(task.chars, 6)
+
+    async def test_cancel_while_a_piece_is_held(self):
+        with self.scripted({1: "hang"}):
+            task, out, pump = await self.started("好的。再见。")
+            await asyncio.wait_for(self.hanging.wait(), 5)
+            pump.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pump
+            await task.upstream.close()
+        # The held audio of 再见 never went out; its session is closed.
+        self.assertEqual(self.audio(out), 10 * len("好的。"))
+        self.assertTrue(self.sessions[1].closed)
+
+    async def test_cancel_while_the_retry_session_opens(self):
+        with self.scripted({1: "readout", 2: "hang-open"}):
+            task, out, pump = await self.started("好的。再见。")
+            await asyncio.wait_for(self.hanging.wait(), 5)
+            pump.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pump
+            await task.upstream.close()
+        self.assertEqual(self.audio(out), 10 * len("好的。"))
+        self.assertEqual(self.msgs(), ["piece held over bound"])
+
+    async def test_an_error_on_the_retry_of_a_carried_piece_goes_again_with_the_voice(self):
+        with self.scripted({1: "readout", 2: "error"}):
+            out, task = await self.go(server.ContextUpstream, ["好的。再见。"], bound=self.BOUND)
+        self.assertEqual(self.audio(out), 10 * len("好的。") + 10 * len("再见。"))
+        self.assertEqual(self.texts(self.sessions), ["好的。", "再见。", "再见。", "再见。"])
+        self.assertIn("references", self.sessions[2].config)
+        self.assertNotIn("references", self.sessions[3].config)
+        self.assertIn("piece retried with the voice", [m for m, _ in self.logged])
+        self.assertEqual(task.upstream.context_pieces, 0)
+
+    async def test_an_error_on_the_retry_of_the_first_piece_fails_the_task(self):
+        with self.scripted({0: "readout", 1: "error"}):
+            with self.assertRaisesRegex(RuntimeError, "upstream error"):
+                await self.go(server.ContextUpstream, ["再见。"], bound=self.BOUND)
+
+    async def test_a_clean_short_piece_plays_whole_and_unchanged(self):
+        out, _ = await self.go(server.ContextUpstream, ["好的。再见。"], bound=self.BOUND)
+        with mock.patch.object(server, "PIECE_HOLD_CHARS", None):
+            free, _ = await self.go(server.ContextUpstream, ["好的。再见。"], bound=self.BOUND)
+        self.assertEqual(out, free)
+        self.assertEqual(self.msgs(), [])
+
+    async def test_a_read_out_is_never_played_and_the_piece_goes_once_more(self):
+        with self.reading("再见", 1):
+            out, task = await self.go(server.ContextUpstream, ["好的。再见。"], bound=self.BOUND)
+        self.assertEqual(self.audio(out), 10 * len("好的。") + 10 * len("再见。"))
+        self.assertEqual(self.texts(self.sessions), ["好的。", "再见。", "再见。"])
+        self.assertEqual(self.msgs(), ["piece held over bound"])
+        self.assertEqual(task.upstream.pieces, 2)
+        # The retry carried the anchor as the first take did.
+        self.assertEqual(task.upstream.context_pieces, 1)
+        self.assertIn("references", self.sessions[2].config)
+        self.assertEqual(self.marks(out)[-1][1], task.chars)
+
+    async def test_a_piece_read_out_on_every_take_is_dropped_unheard(self):
+        with self.reading("再见", 2):
+            out, task = await self.go(server.ContextUpstream, ["好的。再见。"], bound=self.BOUND)
+        self.assertEqual(self.audio(out), 10 * len("好的。"))
+        self.assertEqual(self.msgs(), ["piece held over bound", "piece held over bound",
+                                       "piece dropped: over bound on every take"])
+        # The last mark is the first piece's end: the dropped words are not reported as spoken.
+        self.assertEqual(self.marks(out), [(10 * len("好的。"), len("好的。"))])
+        self.assertEqual(out[-1], None)
+
+    async def test_a_dropped_first_piece_never_anchors(self):
+        with self.reading("好的", 2):
+            out, task = await self.go(server.ContextUpstream, ["好的。再见。还有。"], bound=self.BOUND)
+        self.assertEqual(self.audio(out), 10 * len("再见。") + 10 * len("还有。"))
+        # 再见 goes with the voice alone and anchors 还有.
+        self.assertNotIn("references", self.sessions[2].config)
+        wav = __import__("base64").b64decode(self.sessions[3].config["references"][1]["data"])
+        self.assertEqual(len(wav) - 44, 2 * 10 * len("再见。"))
+
+    async def test_no_retries_drops_the_piece_at_the_first_read_out(self):
+        with mock.patch.object(server, "PIECE_HOLD_RETRIES", 0), self.reading("再见", 1):
+            out, task = await self.go(server.ContextUpstream, ["好的。再见。"], bound=self.BOUND)
+        self.assertEqual(self.audio(out), 10 * len("好的。"))
+        self.assertEqual(self.texts(self.sessions), ["好的。", "再见。"])
+        self.assertEqual(self.msgs(), ["piece held over bound", "piece dropped: over bound on every take"])
+
+    async def test_two_retries_give_a_third_take(self):
+        with mock.patch.object(server, "PIECE_HOLD_RETRIES", 2), self.reading("再见", 2):
+            out, task = await self.go(server.ContextUpstream, ["好的。再见。"], bound=self.BOUND)
+        self.assertEqual(self.audio(out), 10 * len("好的。") + 10 * len("再见。"))
+        self.assertEqual(self.texts(self.sessions), ["好的。", "再见。", "再见。", "再见。"])
+        self.assertEqual(self.msgs(), ["piece held over bound", "piece held over bound"])
+
+    async def test_a_longer_piece_is_not_held_and_is_cut_as_before(self):
+        with self.reading("还有很多", 1):
+            out, task = await self.go(server.ContextUpstream, ["还有很多。"], bound=self.BOUND)
+        # 4 speakable chars > 3: streamed, cut at its bound (14 ms = 224 samples at 16 kHz).
+        self.assertEqual(self.audio(out), 224)
+        self.assertEqual(self.msgs(), ["piece cut"])
+        self.assertEqual(len(self.sessions), 1)
+
+    async def test_nothing_is_held_with_the_cut_off(self):
+        with mock.patch.object(server, "PIECE_CUT", "observe"), self.reading("再见", 1):
+            out, task = await self.go(server.ContextUpstream, ["再见。"], bound=self.BOUND)
+        self.assertEqual(self.audio(out), 10000 * len("再见。"))
+        self.assertEqual(self.msgs(), ["piece over bound"])
+
+
+class HoldCharsTest(unittest.TestCase):
+    def test_values(self):
+        self.assertIsNone(server.hold_chars(None))
+        self.assertIsNone(server.hold_chars(" Off "))
+        self.assertEqual(server.hold_chars(" 12 "), 12)
+        for bad in ("", "0", "-3", "x", "1.5"):
+            with self.assertRaises(ValueError):
+                server.hold_chars(bad)
+
+
+class HoldStateTest(unittest.TestCase):
+    def test_values(self):
+        self.assertEqual(server.hold_state(None, "drama3", "on", "on"), "off")
+        self.assertEqual(server.hold_state(12, "drama3", "on", "on"), "on")
+        for args in (("drama3", "observe", "on"), ("drama3", "off", "on"), ("drama3", "on", "off"),
+                     ("audio8", "on", "on")):
+            self.assertEqual(server.hold_state(12, *args), "inactive", args)
+
+
+class HoldRetriesTest(unittest.TestCase):
+    def test_values(self):
+        self.assertEqual(server.hold_retries(None), 1)
+        self.assertEqual(server.hold_retries(" 0 "), 0)
+        self.assertEqual(server.hold_retries("1"), 1)
+        self.assertEqual(server.hold_retries("3"), 3)
+        for bad in ("", "-1", "x", "1.5", "off"):
+            with self.assertRaises(ValueError):
+                server.hold_retries(bad)
+
+
 class CarryTagsTest(unittest.TestCase):
     def test_cases(self):
         c = server.carry_tags

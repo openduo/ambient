@@ -67,6 +67,20 @@ It does what the upstream leaves undone (for the Audio8 upstream, see
   session per later piece, about 0.2 s more between pieces (hidden behind playback); first audio is
   unchanged. `off` or unset runs the one-session path unchanged; any other value stops the gateway at
   start. `task done` gains `context_pieces`, `listening` gains `piece_context`.
+- **Read-out hold (drama-3 only, `TTSGW_PIECE_HOLD_CHARS=N`, with the cut on and piece context on).**
+  The cut alone still lets the room hear a read-out up to the piece's bound, since audio streams as
+  it arrives. A piece of at most N speakable characters is held until it ends instead: a take within
+  its bound goes out whole; a take past it is dropped unheard (`piece held over bound`) and the piece
+  goes again, up to `TTSGW_PIECE_HOLD_RETRIES` more takes (unset: 1); a read-out on every take drops
+  the piece (`piece dropped: over bound on every take`). A dropped piece gets no sentence mark of its
+  own, but marks are cumulative: when a later piece of the task plays, its mark covers the dropped
+  text too, which the client then treats as heard. Only a dropped last piece is left out of the
+  marks. A task whose every piece is dropped ends as one 60 ms frame of silence (Opus headers, one
+  packet, `task-finished`), not as a task with no audio, which the cerebellum fails along with the
+  rest of its speech; known cost: the channel records that text as spoken. Cost of the hold: a held
+  piece's generation time before its first audio. `off` or unset holds nothing; any other value of
+  either key stops the gateway at start. `listening` gains `piece_hold` (`on`, or `inactive` when the
+  cut or piece context is not on), `piece_hold_chars` and `piece_hold_retries`.
 
 ## Measured
 

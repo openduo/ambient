@@ -112,6 +112,70 @@ try:
     PIECE_CONTEXT = context_mode(os.environ.get("TTSGW_PIECE_CONTEXT"))
 except ValueError as exc:
     sys.exit(f"tts-gateway: {exc}")
+
+
+# drama-3 with piece context and the cut on only. A piece of at most this many speakable chars is
+# held until it ends instead of streamed, so a read-out (audio past the piece's bound) is never
+# played: it is dropped and the piece goes again (TTSGW_PIECE_HOLD_RETRIES); a read-out on every
+# take drops the piece, and the room hears nothing of it rather than the wrong words. A dropped
+# piece's text is still reported as heard when a later piece's mark covers it (marks are
+# cumulative), and a task whose every piece was dropped ends as one frame of silence. Unset or
+# `off`: nothing is held (every piece streams as before). An operational knob: holding costs a
+# held piece its generation time (about 1/7 of its audio length on drama-3) before its first
+# audio. Any other value stops the gateway at start.
+def hold_chars(value):
+    """TTSGW_PIECE_HOLD_CHARS as a positive int, or None (unset or `off`): nothing is held."""
+    if value is None or value.strip().lower() == "off":
+        return None
+    try:
+        n = int(value.strip())
+    except ValueError:
+        n = 0
+    if n <= 0:
+        raise ValueError(f"TTSGW_PIECE_HOLD_CHARS={value!r} is not a positive integer or `off`")
+    return n
+
+
+try:
+    PIECE_HOLD_CHARS = hold_chars(os.environ.get("TTSGW_PIECE_HOLD_CHARS"))
+except ValueError as exc:
+    sys.exit(f"tts-gateway: {exc}")
+
+
+# How many more takes a held piece gets after one passed its bound (TTSGW_PIECE_HOLD_CHARS). An
+# operational knob: each extra take costs the room up to one more read-out's generation time of
+# silence, and a read-out of a given text is often near-certain (one 9-char progress line read the
+# clip on 10 of 10 takes). Unset: 1, as every other retry here. 0: the first read-out drops the
+# piece. Any other value than a non-negative integer stops the gateway at start.
+def hold_retries(value):
+    """TTSGW_PIECE_HOLD_RETRIES as a non-negative int; None (unset) is 1."""
+    if value is None:
+        return 1
+    try:
+        n = int(value.strip())
+    except ValueError:
+        n = -1
+    if n < 0:
+        raise ValueError(f"TTSGW_PIECE_HOLD_RETRIES={value!r} is not a non-negative integer")
+    return n
+
+
+try:
+    PIECE_HOLD_RETRIES = hold_retries(os.environ.get("TTSGW_PIECE_HOLD_RETRIES"))
+except ValueError as exc:
+    sys.exit(f"tts-gateway: {exc}")
+
+
+def hold_state(chars, upstream, cut, context):
+    """The hold as the listening line shows it: `off` (not set), `on`, or `inactive` (set, but it
+    acts only on drama-3's piece-context path with the cut on). A voice without a bound file is
+    still not held; its own `piece bound off` line says so."""
+    if chars is None:
+        return "off"
+    return "on" if upstream != "audio8" and cut == "on" and context == "on" else "inactive"
+
+
+PIECE_HOLD = hold_state(PIECE_HOLD_CHARS, UPSTREAM, PIECE_CUT, PIECE_CONTEXT)
 # Audio8 only: <voice>.codes.json and <voice>.txt per voice (services/audio8).
 VOICES_DIR = os.environ.get("TTSGW_VOICES_DIR", "/opt/ambient/audio8/voices")
 
@@ -357,7 +421,16 @@ class Task:
         try:
             async for pcm in self.upstream.pcm():
                 if pcm is None:
-                    await self._send(self.encoder.encode(b"", final=True), last=True)
+                    packets = self.encoder.encode(b"", final=True)
+                    dropped = getattr(self.upstream, "dropped_pieces", 0)
+                    if self.first_audio is None and not packets and dropped:
+                        # Every piece was dropped (TTSGW_PIECE_HOLD_CHARS): the cerebellum fails a
+                        # task that had text and ends with no audio, which would fail its whole
+                        # speech. One frame of silence makes it a normal, silent task. Known cost:
+                        # the channel records the dropped text as spoken.
+                        packets = self.encoder.encode(b"\0" * (2 * self.encoder.frame), final=True)
+                        self.audio_ms += FRAME_MS
+                    await self._send(packets, last=True)
                     await self._send_marks(final=True)
                     await self.event("task-finished")
                     return
@@ -1112,6 +1185,8 @@ class ContextUpstream(Upstream):
         self.clip = None
         # Pieces synthesised with the anchor as a reference.
         self.context_pieces = 0
+        # Pieces dropped unheard: over the bound on every take (TTSGW_PIECE_HOLD_CHARS).
+        self.dropped_pieces = 0
         # Finished sessions still closing.
         self.closing = set()
         # When client text last arrived (monotonic), and whether the client has finished.
@@ -1285,8 +1360,13 @@ class ContextUpstream(Upstream):
             # closed by the server's idle timeout. Any other failure fails the task, as in Upstream.
             first_piece, first = first, False
             piece_pcm, piece_bytes, limit, chars, started, failed = bytearray(), 0, None, 0, False, False
+            # A short piece is held until it ends (PIECE_HOLD_CHARS): its audio, as received, and
+            # how many of its takes have passed the bound so far.
+            hold = cut and bool(self.bound) and PIECE_HOLD_CHARS is not None and \
+                speakable_chars(piece) <= PIECE_HOLD_CHARS
+            held, read_outs, dropped = [], 0, False
             while True:
-                error = None
+                error, over = None, False
                 try:
                     async for message in self.ws:
                         if isinstance(message, bytes):
@@ -1295,6 +1375,12 @@ class ContextUpstream(Upstream):
                             piece_bytes += len(message)
                             if keep and anchor is None:
                                 piece_pcm += message
+                            if hold:
+                                if limit is not None and piece_bytes > limit:
+                                    over = True  # none of this take was played
+                                    break
+                                held.append(message)
+                                continue
                             if cut and limit is not None and piece_bytes > limit:
                                 message = message[:max(0, len(message) - (piece_bytes - limit))]
                                 if not message:
@@ -1329,6 +1415,13 @@ class ContextUpstream(Upstream):
                                         reason="bound is not a finite number of bytes")
                         elif kind == "audio.done":
                             failed = failed or bool(ev.get("error"))
+                            # A held piece ended within its bound: it goes out now, whole.
+                            for data in held:
+                                in_bytes += len(data)
+                                pcm = self._resample(data)
+                                if pcm:
+                                    yield pcm
+                            held = []
                             if limit is not None and piece_bytes > limit:
                                 failed = True
                                 log("piece cut" if cut else "piece over bound", task=self.task.id,
@@ -1347,6 +1440,28 @@ class ContextUpstream(Upstream):
                 except ConnectionClosed as exc:
                     # An abnormal close is the same failure as a normal one before session.done.
                     error = f"upstream closed before session.done: {exc}"
+                if over:
+                    # A held take passed the bound: drop it unheard. The piece goes once more as
+                    # the same request (PIECE_HOLD_RETRIES more takes); then a read-out drops the piece.
+                    self._close_later(self.ws)
+                    self.pieces -= 1
+                    read_outs += 1
+                    log("piece held over bound", task=self.task.id, piece=self.pieces, chars=chars,
+                        bound_ms=round(bound_ms(self.bound, chars)), take=read_outs, context=carried)
+                    held, failed = [], True
+                    if read_outs > PIECE_HOLD_RETRIES:
+                        log("piece dropped: over bound on every take", task=self.task.id, piece=self.pieces,
+                            chars=chars, takes=read_outs)
+                        dropped = True
+                        break
+                    was = carried
+                    self.ws, carried = await self._session(anchor if carried else None)
+                    if was and not carried:
+                        self.context_pieces -= 1
+                        anchor = None  # refused: this piece goes with the voice and may anchor anew
+                    await self._send_piece(self.ws, send)
+                    piece_pcm, piece_bytes, limit, started, failed = bytearray(), 0, None, False, False
+                    continue
                 if error is None:
                     break
                 idle = "idle timeout" in error or error.startswith("upstream closed")
@@ -1362,6 +1477,15 @@ class ContextUpstream(Upstream):
                 self._close_later(self.ws)
                 self.ws, _ = await self._session()
                 await self._send_piece(self.ws, send)
+            if dropped:
+                # Nothing of it was played and it never anchors; its session is already closing.
+                # It gets no mark of its own: the previous piece's mark went out at this piece's
+                # audio.start, and marks are cumulative, so the next piece's mark covers its text
+                # too (reported as heard). Only a trailing dropped piece is left out of the marks.
+                self.dropped_pieces += 1
+                if carried:
+                    self.context_pieces -= 1  # it carried the anchor, but no audio of it went out
+                continue
             self._close_later(self.ws)
             # Every piece sent has words (the planner sends no word-free piece), so audio is enough.
             # Only while there is no anchor is a piece synthesised from the voice alone (see above).
@@ -1582,7 +1706,9 @@ def health(connection, request):
 async def main():
     async with serve(handle, BIND, PORT, process_request=health, max_size=None):
         log("listening", bind=BIND, port=PORT, upstream=UPSTREAM_URL, piece_cut=PIECE_CUT,
-            **({"piece_context": PIECE_CONTEXT} if PIECE_CONTEXT != "off" else {}))
+            **({"piece_context": PIECE_CONTEXT} if PIECE_CONTEXT != "off" else {}),
+            **({"piece_hold": PIECE_HOLD, "piece_hold_chars": PIECE_HOLD_CHARS,
+                "piece_hold_retries": PIECE_HOLD_RETRIES} if PIECE_HOLD_CHARS is not None else {}))
         await asyncio.Future()
 
 
