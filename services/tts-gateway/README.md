@@ -36,6 +36,37 @@ It does what the upstream leaves undone (for the Audio8 upstream, see
 - **Colons (drama-3 only).** drama-3 often speaks its voice reference's transcript for a piece
   shaped `label：text`, so a colon goes out as a comma (`：` as `，`, `:` as `,`, one character for
   one) unless a decimal digit stands on both sides (`10:30`).
+- **Word-free pieces (drama-3 only).** drama-3 never receives a piece with no word outside
+  brackets and paired tags: a direction alone (`[笑]`) or after a piece's final sentence end
+  (`好的。[笑]` goes out as `好的[笑]。`), a closing tag or quote, a parenthetical alone. A text with
+  no word at all finishes with no audio.
+- **Over-long pieces (drama-3 only).** A piece sometimes comes back as the voice reference's
+  transcript read aloud. `<voice>.bound.json` in the voices directory (`TTSGW_PIECE_BOUND_DIR`,
+  default `voices/` in the install root) gives the longest audio a piece may have,
+  `rate_ms_per_char` x its speakable characters + `residual_ms`, for the clip `<voice>.wav` whose
+  sha256 it names (`reference_sha256`; a mismatch disables the bound). `TTSGW_PIECE_CUT=on` cuts a
+  piece's audio at the bound, `observe` only logs `piece over bound` (numbers, no text), `off` or
+  unset does neither; any other value stops the gateway at start.
+- **Piece context (drama-3 only, `TTSGW_PIECE_CONTEXT=on`).** drama-3 synthesises every piece of a
+  session conditioned on the voice's clip alone, so timbre, accent, pace and loudness are a fresh draw
+  at each sentence and can jump inside one reply. With piece context the gateway cuts the pieces
+  itself, as the server would, and opens one upstream session per piece: the first exactly as without
+  it, every later one with two references, the voice's clip with its transcript and the anchor's
+  audio. The anchor is a clean piece of the same reply synthesised from the clip alone, normally the
+  first; every later piece copies its voice. A piece that itself had a piece reference never becomes
+  the anchor: chaining each piece to the one before it let the voice drift further from the clip with
+  every piece of a long reply. The anchor goes without its words (its transcript is the bare speaker
+  tag `<|speaker:0|>`): with them, drama-3 sometimes spoke that sentence again in place of the new
+  one. A piece that failed or passed the over-long bound does not become the anchor; a session
+  carrying the anchor that is refused or fails before audio goes again with the clip alone, and that
+  piece, if clean, becomes the new anchor. Nothing is carried without an active bound (`TTSGW_PIECE_CUT` `observe` or `on`, `<voice>.bound.json`) and
+  `<voice>.txt`. A paired tag open at a piece end is closed there and reopened in the next piece.
+  Since no session stays open between pieces, the gateway itself fails a task whose client sends no
+  text for 30 s while nothing is left to synthesise, the limit drama-3's session applies without
+  piece context (`IDLE_TIMEOUT_S` in its `serve/speech_ws.py`; change both together). Cost: a new
+  session per later piece, about 0.2 s more between pieces (hidden behind playback); first audio is
+  unchanged. `off` or unset runs the one-session path unchanged; any other value stops the gateway at
+  start. `task done` gains `context_pieces`, `listening` gains `piece_context`.
 
 ## Measured
 
@@ -105,8 +136,9 @@ The installed scripts serve the root they are installed in. `./smoke.sh` is the 
 for this leg: it streams text a character at a time, as the cerebellum does, and checks the task
 events, the Opus headers and every packet's duration.
 
-The `task done` log line carries numbers only: first audio, audio length and the number of
-characters the task received, never the text.
+The `task done` log line carries numbers only: first audio, audio length, the number of
+characters the task received and of pieces (and with piece context, of pieces that carried the
+anchor), never the text.
 
 ## Audio8 upstream
 
