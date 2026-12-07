@@ -1,0 +1,57 @@
+--- a/sglang_omni/serve/speech_ws.py
++++ b/sglang_omni/serve/speech_ws.py
+@@ -583,10 +583,10 @@
+             else:
+                 pass
+             message_size = self.receive_message_size(message)
++            # Bounded by bytes only: a client that streams text a sentence at a time sends many
++            # small messages while one sentence generates, and a message count would close it.
+             if (
+-                len(self.buffered_receive_messages)
+-                >= MAX_BUFFERED_RECEIVE_MESSAGES_DURING_GENERATION
+-                or message_size > MAX_TEXT_MESSAGE_BYTES
++                message_size > MAX_TEXT_MESSAGE_BYTES
+                 or self.buffered_receive_message_bytes + message_size
+                 > MAX_BUFFERED_RECEIVE_BYTES_DURING_GENERATION
+             ):
+--- a/tests/unit_test/serve/test_speech_ws.py
++++ b/tests/unit_test/serve/test_speech_ws.py
+@@ -1104,17 +1104,19 @@
+     asyncio.run(run())
+ 
+ 
+-def test_speech_websocket_disconnect_watch_aborts_on_buffer_overflow() -> None:
++def test_speech_websocket_disconnect_watch_buffers_many_small_messages() -> None:
+     async def run() -> None:
+         client_impl = PausingStreamingSpeechClient()
++        count = MAX_BUFFERED_RECEIVE_MESSAGES_DURING_GENERATION + 1
+         websocket = RecordingWebSocket(
+             receive_messages=[
+                 {
+                     "type": "websocket.receive",
+                     "text": json.dumps({"type": "input.text", "text": str(index)}),
+                 }
+-                for index in range(MAX_BUFFERED_RECEIVE_MESSAGES_DURING_GENERATION + 1)
+-            ],
++                for index in range(count)
++            ]
++            + [{"type": "websocket.disconnect"}],
+             receive_after_bytes=1,
+         )
+         session = SpeechWebSocketSession(
+@@ -1127,13 +1129,8 @@
+         with pytest.raises(WebSocketDisconnect):
+             await session.generate_sentence("Hello.")
+ 
+-        assert (
+-            len(session.buffered_receive_messages)
+-            == MAX_BUFFERED_RECEIVE_MESSAGES_DURING_GENERATION
+-        )
+-        assert client_impl.aborted == [f"{session.session_id}-0"]
+-        assert session.active_request_id is None
+-        assert session.closed is True
++        assert len(session.buffered_receive_messages) == count
++        assert session.closed is False
+ 
+     asyncio.run(run())
+ 

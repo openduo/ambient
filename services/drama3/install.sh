@@ -25,7 +25,8 @@ SRC_TARBALL="${DRAMA3_SRC_TARBALL:-}"
 PIP_INDEX="${DRAMA3_PIP_INDEX:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PATCH="$SCRIPT_DIR/0001-speech-ws-period-before-whitespace.diff"
+PATCHES=("$SCRIPT_DIR/0001-speech-ws-period-before-whitespace.diff"
+  "$SCRIPT_DIR/0002-speech-ws-buffer-bounded-by-bytes.diff")
 
 say() { printf '\n== %s\n' "$1"; }
 
@@ -50,12 +51,14 @@ else
   echo "already present: $ROOT/src"
 fi
 
-say "patch: a period ends a sentence only before whitespace"
-if patch -d "$ROOT/src" -p1 -R -s -f --dry-run <"$PATCH" >/dev/null; then
-  echo "already applied"
-else
-  patch -d "$ROOT/src" -p1 -s <"$PATCH"
-fi
+for patch_file in "${PATCHES[@]}"; do
+  say "patch: $(basename "$patch_file")"
+  if patch -d "$ROOT/src" -p1 -R -s -f --dry-run <"$patch_file" >/dev/null; then
+    echo "already applied"
+  else
+    patch -d "$ROOT/src" -p1 -s <"$patch_file"
+  fi
+done
 
 say "weights from ModelScope: $MODEL_ID"
 if [ ! -f "$MODEL_DIR/config.json" ]; then

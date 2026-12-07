@@ -32,7 +32,7 @@ the SGLang image, then builds the serving venv inside that image.
   measured; no release carried it.
 - **protobuf overrides.** The project declares them under `[tool.uv] override-dependencies`,
   which `uv pip install` does not read, so `install.sh` passes them explicitly.
-- **One patch.** [`0001-speech-ws-period-before-whitespace.diff`](0001-speech-ws-period-before-whitespace.diff)
+- **Patch 0001.** [`0001-speech-ws-period-before-whitespace.diff`](0001-speech-ws-period-before-whitespace.diff)
   changes the server's sentence split: a `.` ends a sentence only when whitespace follows it, so
   `2.5` and `main.py` are no longer cut into pieces synthesised apart, and a `.` at the end of the
   buffered text waits for the next character or the end of input. `!?。！？` are unchanged; clause
@@ -45,6 +45,12 @@ the SGLang image, then builds the serving venv inside that image.
   ```
 
   Undo with `patch -R` and the same restart.
+
+- **Patch 0002.** [`0002-speech-ws-buffer-bounded-by-bytes.diff`](0002-speech-ws-buffer-bounded-by-bytes.diff)
+  drops the server's limit of 16 client messages held while one sentence generates; the 2 MiB
+  byte bound on them stays. The gateway sends one message per sentence end, so a text that arrives
+  faster than it is spoken (a read-aloud of about 30 sentences in 1.5 s) passed 16 during the
+  first sentence, and the server closed the socket without an error event. Apply and undo it like 0001.
 
 Knobs: `DRAMA3_IMAGE` (a registry mirror's name for the same tag), `DRAMA3_SRC_TARBALL` (for a host
 without GitHub), `DRAMA3_PIP_INDEX`, `DRAMA3_MODEL_ID`, `DRAMA3_MODEL_DIR`, `DRAMA3_GPU`.
