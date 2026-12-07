@@ -161,6 +161,11 @@ Capture also needs WebCodecs and AudioWorklet. The page's own capability probe n
 Safari 16.4+ or Firefox 130+ when WebCodecs is missing. A browser that has neither still connects,
 watches and types.
 
+The camera's H.264 video, when the cerebellum asks for it, also needs a browser that can hand camera
+frames to a worker: Chrome, Edge and Safari 18 or later. The frames come from the camera track, so a
+page that is not on screen keeps the full frame rate. A browser without it (Firefox) declines the
+camera with `no_track_processor` and the room shows vision off; audio and text are unaffected.
+
 ## Accounts and credentials
 
 | credential              | for                                                              | notes                                                                                                                  |

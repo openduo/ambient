@@ -177,6 +177,7 @@ function build(opts: { now?: () => number } = {}) {
       }
     },
     tuning: TUNING,
+    explainCamera: false,
     ...(opts.now ? { now: opts.now } : {}),
     scheduler: {
       after: (ms, fn) => {

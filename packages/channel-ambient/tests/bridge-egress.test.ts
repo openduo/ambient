@@ -128,6 +128,7 @@ function build() {
     tenantNotesPath: path.join(dir, "people.md"),
     cerebellum: { url: "wss://cere.test/", token: "t", connect: () => cere.socket },
     tuning: TUNING,
+    explainCamera: false,
     now: () => clock,
     scheduler: {
       after: (ms, fn) => {

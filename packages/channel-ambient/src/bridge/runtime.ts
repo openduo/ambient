@@ -118,19 +118,27 @@ export type EdgeHub = {
 
 /** Link to the brain. `ingress` returns `event_id`; output reverse-maps through it. */
 export type BrainPort = {
-  ingress(input: {
-    uttId: string;
-    /** Present when the input is a message; it derives the daemon's idempotency key. */
-    messageId?: string;
-    /** Present when the input is a playback report of its own; a resend keeps its key. */
-    reportId?: string;
-    text: string;
-    /** The channel's blocks, placed before the input. */
-    note?: string;
-    /** The cerebellum's reminder, placed after the input as the last text of the turn. */
-    reminder?: string;
-    attachments?: AmbientAttachment[];
-  }): Promise<string>;
+  ingress(
+    input: {
+      uttId: string;
+      /** Present when the input is a message; it derives the daemon's idempotency key. */
+      messageId?: string;
+      /** Present when the input is a playback report of its own; a resend keeps its key. */
+      reportId?: string;
+      text: string;
+      /** The channel's blocks, placed before the input. */
+      note?: string;
+      /** The cerebellum's reminder, placed after the input as the last text of the turn. */
+      reminder?: string;
+      attachments?: AmbientAttachment[];
+    },
+    onSent?: () => void
+  ): Promise<string>;
+  /**
+   * The port can hold a call before it reaches the daemon (a picture still arriving, say); it then
+   * calls `onSent` when the call leaves. Without this flag a call leaves when it is made.
+   */
+  reportsSent?: true;
   /**
    * Cancel the brain's live turn (the daemon's `/cancel`). Resolves once the daemon has acted on
    * it; a turn it ends closes with its own terminal.
@@ -1591,12 +1599,15 @@ export class BridgeRuntime {
 
   openCerebellum(input: {
     room: string;
+    /** The descriptor's `tenant`; absent, the room is its own tenant and the frame omits it. */
+    tenant?: string;
     edge: "web" | "client" | "device";
     context?: AmbientTranscriptLine[];
   }): void {
     this.deps.cerebellum.send({
       ev: "open",
       room: input.room,
+      ...(input.tenant !== undefined ? { tenant: input.tenant } : {}),
       edge: input.edge,
       protocol: CERE_PROTOCOL_MAJOR,
       context: input.context,
@@ -1937,14 +1948,17 @@ export class BridgeRuntime {
       }
       // Advance context only after delivery; ingresses may resolve out of order.
       const sentAt: string = new Date().toISOString();
-      open.sent = true;
+      if (!this.deps.brain.reportsSent) open.sent = true;
       // A call that throws at once fails like one that rejects: it must not stop the hand-off line.
       let sent: Promise<string>;
       try {
         sent = this.deps.brain.ingress(
           input.request((why, surface, place) =>
             this.buildIngressPrefix(why, input.reports, surface, place)
-          )
+          ),
+          () => {
+            open.sent = true;
+          }
         );
       } catch (error) {
         sent = Promise.reject(error);

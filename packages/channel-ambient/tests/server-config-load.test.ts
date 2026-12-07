@@ -243,6 +243,62 @@ describe("a doctrine that predates the playback report", () => {
   });
 });
 
+describe("an install whose doctrine predates the camera block", () => {
+  const KIND = path.join(KERNEL, "config", "ambient.md");
+  const explained = (files: Record<string, string>) =>
+    loadAmbientRuntimeConfig({
+      runtimeInfo: runtimeInfo(),
+      seams: seams(files, { [CHANNELS]: ["ambient-kitchen", "ambient-study"] })
+    }).rooms.map((room) => [room.roomId, room.explainCamera]);
+
+  it("has the block explain itself when neither body mentions it", () => {
+    expect(
+      explained({
+        [KIND]: "---\nbridge: {}\n---\nold doctrine",
+        [descriptorPath("ambient-kitchen")]: "---\ndisplay_name: K\n---\nroom text"
+      })
+    ).toEqual([
+      ["kitchen", true],
+      ["study", true]
+    ]);
+    expect(explained({})).toEqual([
+      ["kitchen", true],
+      ["study", true]
+    ]);
+  });
+
+  it("leaves it to the doctrine in every room when the kind body mentions it", () => {
+    expect(explained({ [KIND]: "---\nbridge: {}\n---\n- `<ambient-camera>`: the camera" })).toEqual(
+      [
+        ["kitchen", false],
+        ["study", false]
+      ]
+    );
+  });
+
+  it("leaves it to the doctrine only in the room whose descriptor body mentions it", () => {
+    expect(
+      explained({
+        [KIND]: "---\nbridge: {}\n---\nold doctrine",
+        [descriptorPath("ambient-kitchen")]:
+          "---\ndisplay_name: K\n---\n`<ambient-camera>`: the camera"
+      })
+    ).toEqual([
+      ["kitchen", false],
+      ["study", true]
+    ]);
+  });
+
+  it("counts a mention in the body only, not in the frontmatter", () => {
+    expect(explained({ [KIND]: "---\n# <ambient-camera>\nbridge: {}\n---\nold doctrine" })).toEqual(
+      [
+        ["kitchen", true],
+        ["study", true]
+      ]
+    );
+  });
+});
+
 describe("the descriptor's tenant", () => {
   const load = (kitchen: string) =>
     loadAmbientRuntimeConfig({

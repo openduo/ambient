@@ -164,6 +164,7 @@ function makeSessionWith<S extends Synthesis>(
 ) {
   const perception = new FakePerception();
   const wire: Wire = { frames: [], audio: [], timeline: [] };
+  const logs: Array<{ message: string; detail?: Record<string, unknown> }> = [];
   const sink: SessionSink = {
     sendFrame: (f) => {
       wire.frames.push(f);
@@ -182,9 +183,10 @@ function makeSessionWith<S extends Synthesis>(
     nextSpeechId: () => `s${++n}`,
     transcribeVoiceNote,
     // Wall clock keeps the echo-text tail live outside clock-specific cells.
-    now: () => Date.now()
+    now: () => Date.now(),
+    onLog: (message, detail) => void logs.push({ message, ...(detail ? { detail } : {}) })
   });
-  return { session, perception, synthesis, wire };
+  return { session, perception, synthesis, wire, logs };
 }
 
 function makeSession() {
@@ -218,7 +220,7 @@ describe("open: rebuilding state inside one connection", () => {
   it("the video path refuses a part as no_sight and feeds no audio", () => {
     const { session, perception } = makeSession();
     session.handleFrame(OPEN);
-    expect(session.handleVideoPart()).toBe("no_sight");
+    expect(session.handleVideoPart(new Uint8Array([0x02]))).toBe("no_sight");
     expect(perception.audio).toHaveLength(0);
   });
 
@@ -284,6 +286,63 @@ describe("an ack carries its own audio, saving one round trip", () => {
       action: "ingress",
       reaction: { speech_id: "s1" }
     });
+  });
+
+  it("an ingress's camera picture follows it, after its filler's first sound, and its size is logged", () => {
+    const picture = { at: 1_761_800_000_000, mime: "image/jpeg" as const, data: "/9j/AAAA" };
+    const { session, perception, wire, logs } = makeSessionWith(new SyncSynthesis("chunk"));
+    session.handleFrame(OPEN);
+    perception.events.onAction({
+      uttId: "u19",
+      kind: "ingress",
+      text: "看看这个",
+      speechText: "我看下",
+      why: "test fixture",
+      picture
+    });
+    expect(wire.timeline).toEqual([
+      "frame:action",
+      "frame:speak_begin",
+      "audio",
+      "frame:ingress_picture"
+    ]);
+    perception.events.onAction({
+      uttId: "u20",
+      kind: "ingress",
+      text: "这是什么",
+      why: "test fixture",
+      picture
+    });
+    expect(wire.timeline.slice(4)).toEqual(["frame:action", "frame:ingress_picture"]);
+    const actions = wire.frames.filter((f) => f.ev === "action");
+    expect(actions.map((a) => (a as { picture_follows?: true }).picture_follows)).toEqual([
+      true,
+      true
+    ]);
+    expect(JSON.stringify(actions)).not.toContain(picture.data);
+    const pictures = wire.frames.filter((f) => f.ev === "ingress_picture");
+    expect(pictures).toEqual([
+      { ev: "ingress_picture", utt_id: "u19", picture },
+      { ev: "ingress_picture", utt_id: "u20", picture }
+    ]);
+    for (const f of [...actions, ...pictures]) expect(isCereDownlinkFrame(f)).toBe(true);
+    expect(logs.filter((l) => l.message === "ingress picture sent").map((l) => l.detail)).toEqual([
+      { uttId: "u19", bytes: picture.data.length },
+      { uttId: "u20", bytes: picture.data.length }
+    ]);
+  });
+
+  it("an ingress without a picture announces none", () => {
+    const { session, perception, wire } = makeSession();
+    session.handleFrame(OPEN);
+    perception.events.onAction({
+      uttId: "u21",
+      kind: "ingress",
+      text: "在吗",
+      why: "test fixture"
+    });
+    expect(wire.frames.map((f) => f.ev)).toEqual(["action"]);
+    expect(wire.frames[0]).not.toHaveProperty("picture_follows");
   });
 
   /** ignore is silent — without speechText it must not start synthesis. */

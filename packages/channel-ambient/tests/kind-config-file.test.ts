@@ -7,6 +7,9 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { readSightCacheConfig, SIGHT_CACHE_DEFAULTS } from "../src/bridge/sight-cache";
+import { parseFrontmatter } from "../src/server/config-load";
+
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MD = readFileSync(path.join(PKG_ROOT, "config", "ambient.md"), "utf8");
 
@@ -57,17 +60,24 @@ describe("kind prompt body", () => {
     expect(flat).not.toContain("follows instead");
   });
 
-  /** Who people are is the tenant's and voice numbers the room's, so their notes differ. */
-  it("puts who people are in the tenant notes and keeps voice numbers in the room notes", () => {
+  /** Face numbers are the tenant's and voice numbers the room's, so their notes differ. */
+  it("puts who a face number is in the tenant notes and keeps voice numbers in the room notes", () => {
     const flat = PROMPT.replace(/\s+/g, " ");
     expect(flat).toContain("`<ambient-tenant-notes>`: which file holds the tenant notes");
-    expect(flat).toContain("voice numbers belong to this room alone");
     expect(flat).toContain(
-      "Belongs there: who people are, as it holds in every room of the tenant."
+      "When you recognise who a face number is, write one line in the tenant notes, not the room notes."
     );
+    expect(flat).toContain("voice numbers belong to this room alone");
+    expect(flat).toContain("Belongs there: who a face number `f<n>` is.");
     expect(flat).toContain(
       "Keep it short: the whole file is sent every time, so each extra line costs money and dilutes the real knowledge."
     );
+  });
+
+  /** A body that mentions the camera block is what keeps a fresh install's camera block bare. */
+  it("explains the camera block, without a labelled file", () => {
+    expect(PROMPT).toContain("<ambient-camera>");
+    expect(PROMPT).not.toContain("`labelled`");
   });
 });
 
@@ -123,6 +133,17 @@ describe("frontmatter never drifts away from the code", () => {
     ]) {
       expect(frontmatter, key).toMatch(new RegExp(`^ {2}${key}: `, "m"));
     }
+  });
+});
+
+describe("the sight: block", () => {
+  /** An installed copy without the block reads the code's defaults, so both must say the same. */
+  it("ships every key at the value the code falls back to", () => {
+    const fm = parseFrontmatter(MD) ?? {};
+    const sight = fm.sight as Record<string, unknown>;
+    expect(Object.keys(sight).sort()).toEqual(Object.keys(SIGHT_CACHE_DEFAULTS).sort());
+    expect(readSightCacheConfig(fm)).toEqual(readSightCacheConfig(undefined));
+    expect(sight.collect === false || sight.collect === "off").toBe(true);
   });
 });
 

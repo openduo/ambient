@@ -96,7 +96,8 @@ function bridgeFor(cerebellumPort: number | null): { bridge: AmbientBridge; room
     ...(cerebellumPort === null
       ? {}
       : { cerebellum: { url: `ws://127.0.0.1:${cerebellumPort}/`, token: "secret" } }),
-    tuning: TUNING
+    tuning: TUNING,
+    explainCamera: false
   });
   closers.push(() => rmSync(dir, { recursive: true, force: true }));
   const room = {

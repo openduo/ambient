@@ -281,6 +281,15 @@ describe("cerebellum downlink frames", () => {
     expect(isCereUplinkFrame({ ev: "speak_flush", speech_id: "c-u1", text_end: -1 })).toBe(true);
   });
 
+  /** Rooms of one tenant share face numbers; an open without the field is its own tenant. */
+  it("accepts an optional non-empty tenant on open", () => {
+    const open = { ev: "open", room: "office", edge: "web", protocol: 2 };
+    expect(isCereUplinkFrame(open)).toBe(true);
+    expect(isCereUplinkFrame({ ...open, tenant: "home" })).toBe(true);
+    expect(isCereUplinkFrame({ ...open, tenant: "" })).toBe(false);
+    expect(isCereUplinkFrame({ ...open, tenant: 7 })).toBe(false);
+  });
+
   /** A sentence end: a point in the speech's audio and a length of its words. */
   it("requires a non-negative audio_ms and a non-negative integer text_end on speak_mark", () => {
     const mark = { ev: "speak_mark", speech_id: "s42", audio_ms: 1234.5, text_end: 12 };

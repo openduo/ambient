@@ -13,7 +13,7 @@ import type {
   CereOpenFrame,
   CereUplinkFrame,
   CereVoiceMessageFrame,
-  MediaFrameError
+  VideoPartError
 } from "@openduo/ambient-protocol";
 
 import {
@@ -27,6 +27,7 @@ import { SerialSynthesizer, type SynthEffect, type SynthRequest } from "./synth"
 import type { SpokenKind } from "./ports";
 import type { ImlogEntry } from "./wake/room-record";
 import type { VoiceNoteTranscriber } from "./voice-note";
+import type { SightConnection } from "./sight/room";
 import type {
   InjectedKnowledge,
   PerceivedAction,
@@ -36,10 +37,11 @@ import type {
 } from "./ports";
 
 /**
- * Why a binary frame of the uplink was dropped: a rule of the frame itself, or `no_sight`, a video
- * part that reached a cerebellum with no sight to take it.
+ * Why a binary frame of the uplink was dropped: a rule of the frame itself or of the video parts
+ * between them (sight's reassembly), or `no_sight`, a video part that reached a cerebellum or a
+ * room with no sight to take it.
  */
-export type BinaryDropRule = MediaFrameError | "no_sight";
+export type BinaryDropRule = VideoPartError | "no_sight";
 
 export type SessionSink = {
   sendFrame(frame: CereDownlinkFrame): void;
@@ -57,6 +59,12 @@ export type SessionDeps = {
   now: () => number;
   /** Lifecycle diagnostics for the serial synthesis chain. */
   onLog?: (message: string, detail?: Record<string, unknown>) => void;
+  /**
+   * Sight, for a room that has it: asks the channel for the camera's video after `open`, receives
+   * its binary parts, sends its own key frame requests, and observes every frame both ways for its
+   * event log. Absent: no camera frame is ever sent and a video part is a drop (`no_sight`).
+   */
+  sight?: SightConnection;
 };
 
 /** Queued speeches retain text and flush boundaries until a synthesis handle exists. */
@@ -113,9 +121,40 @@ export class CerebellumSession {
     { packets: Uint8Array[]; next: number; head?: { at: string; source: AmbientVoiceSource } }
   >();
 
-  constructor(private readonly deps: SessionDeps) {}
+  constructor(private readonly deps: SessionDeps) {
+    const sight = deps.sight;
+    if (sight) {
+      const sink = deps.sink;
+      this.deps = {
+        ...deps,
+        sink: {
+          sendFrame: (frame) => {
+            this.observe(() => sight.down(frame));
+            sink.sendFrame(frame);
+          },
+          sendAudio: (packet) => {
+            this.observe(() => sight.audio());
+            sink.sendAudio(packet);
+          }
+        }
+      };
+      // Sight's own frames (a key frame request) leave through the same sink, observed like any.
+      this.observe(() => sight.bind((frame) => this.deps.sink.sendFrame(frame)));
+    }
+  }
+
+  /** Sight only observes: an error in it is logged and never stops a frame or a packet. */
+  private observe(action: () => void): void {
+    try {
+      action();
+    } catch (error) {
+      this.deps.onLog?.("sight observer failed", { error: String(error) });
+    }
+  }
 
   handleFrame(frame: CereUplinkFrame): void {
+    const sight = this.deps.sight;
+    if (sight) this.observe(() => sight.up(frame));
     switch (frame.ev) {
       case "open":
         this.onOpen(frame);
@@ -292,13 +331,19 @@ export class CerebellumSession {
   }
 
   /**
-   * The video path, called once per binary frame whose byte 0 is the video kind. This cerebellum
-   * has no sight and never asks for a camera, so no video part should arrive and none is kept: the
-   * frame is not read. Returns the rule that dropped the frame, or null when the frame was taken;
-   * the server logs a drop.
+   * The video path, called once per binary frame whose byte 0 is the video kind. A room with sight
+   * hands the part to its reassembly; a room without it never asks for a camera, so no video part
+   * should arrive and none is kept: the frame is not read. Returns the rule that dropped the frame,
+   * or null when the frame was taken; the server logs a drop.
    */
-  handleVideoPart(): BinaryDropRule | null {
-    return "no_sight";
+  handleVideoPart(frame: Uint8Array): BinaryDropRule | null {
+    const sight = this.deps.sight;
+    if (!sight) return "no_sight";
+    let dropped: BinaryDropRule | null = null;
+    this.observe(() => {
+      dropped = sight.videoPart(frame);
+    });
+    return dropped;
   }
 
   /** Close queued work and invalidate callbacks before releasing connection-local state. */
@@ -312,6 +357,8 @@ export class CerebellumSession {
     /** The room-scoped judge outlives this connection and must settle the same partial play. */
     this.deps.perception.noteMouthGone();
     this.deps.perception.close();
+    const sight = this.deps.sight;
+    if (sight) this.observe(() => sight.close());
     this.opened = false;
   }
 
@@ -386,6 +433,8 @@ export class CerebellumSession {
         ...(frame.mind.step !== undefined ? { step: frame.mind.step } : {})
       });
     }
+    if (this.deps.sight)
+      this.deps.sink.sendFrame({ ev: "camera", capture: this.deps.sight.capture });
   }
 
   /**
@@ -450,6 +499,7 @@ export class CerebellumSession {
             text: action.text,
             why: action.why,
             ...(action.note !== undefined ? { note: action.note } : {}),
+            ...(action.picture ? { picture_follows: true as const } : {}),
             reaction: { text: action.speechText, speech_id: speechId }
           };
           speech = { speechId, text: action.speechText };
@@ -461,7 +511,8 @@ export class CerebellumSession {
             action: "ingress",
             text: action.text,
             why: action.why,
-            ...(action.note !== undefined ? { note: action.note } : {})
+            ...(action.note !== undefined ? { note: action.note } : {}),
+            ...(action.picture ? { picture_follows: true as const } : {})
           };
         }
         break;
@@ -475,8 +526,27 @@ export class CerebellumSession {
     }
 
     this.deps.sink.sendFrame(frame);
-    if (early?.row) this.deps.sink.sendFrame({ ev: "imlog", entries: [early.row] });
-    if (speech) this.applySynth(this.synth.request(speech));
+    try {
+      if (early?.row) this.deps.sink.sendFrame({ ev: "imlog", entries: [early.row] });
+      if (speech) this.applySynth(this.synth.request(speech));
+    } finally {
+      // After the filler has started: a picture of tens of kilobytes ahead of it on the link
+      // would delay the sound that covers the brain's latency.
+      // Invariant: the picture is sent in this synchronous block, right after its action. The
+      // channel holds the ingress until its picture arrives and gives up at the next action frame;
+      // deferring this send would let another action overtake it and the ingress lose its picture.
+      if (action.kind === "ingress" && action.picture) {
+        this.deps.sink.sendFrame({
+          ev: "ingress_picture",
+          utt_id: action.uttId,
+          picture: action.picture
+        });
+        this.deps.onLog?.("ingress picture sent", {
+          uttId: action.uttId,
+          bytes: action.picture.data.length
+        });
+      }
+    }
   }
 
   /** Apply effects from the pure serial synthesizer to the injected synthesis port. */

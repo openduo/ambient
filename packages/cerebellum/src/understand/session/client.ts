@@ -3,6 +3,8 @@
 
 import { randomUUID } from "node:crypto";
 
+import { withCamera, type RequestPicture } from "../../sight/wording";
+
 /**
  * What the upstream reported for one call. Token counts and the model id are copied as returned;
  * absent fields stay absent.
@@ -28,6 +30,18 @@ export type JudgeMessage =
   | { role: "assistant"; content?: string; tool_calls?: JudgeToolCall[] }
   | { role: "tool"; tool_call_id: string; content: string };
 
+/** One part of a user message that carries a picture, in the OpenAI chat shape. */
+export type JudgeContentPart =
+  { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
+
+/**
+ * A user message carrying a picture. Kept apart from `JudgeMessage`: it exists only on the wire of
+ * a request with a picture, and everything that renders or reads history keeps reading strings.
+ */
+export type JudgePictureMessage = { role: "user"; content: readonly JudgeContentPart[] };
+
+export type JudgeRequestMessage = JudgeMessage | JudgePictureMessage;
+
 export type JudgeRequest = {
   messages: readonly JudgeMessage[];
   /** Byte-stable across slices — the tools block is part of the cached prefix. */
@@ -40,7 +54,28 @@ export type JudgeRequest = {
    * is decoded from the complete reply, and a throwing callback is swallowed.
    */
   onCalls?: (calls: readonly JudgeToolCall[]) => void;
+  /**
+   * Names this call's dump files (`<stamp>-understand.json` and the response beside it), so a
+   * caller can join its own records to them. Absent: a fresh time-and-random stamp. Never sent.
+   */
+  dumpStamp?: string;
+  /**
+   * A camera picture, placed into the messages on the way out (`sight/wording.ts`). Absent: the
+   * body is built from `messages` alone, exactly as without sight.
+   */
+  camera?: RequestPicture;
 };
+
+/** The judge answered with a non-2xx status: it refused this request, as opposed to failing to answer. */
+export class JudgeHttpError extends Error {
+  constructor(
+    readonly status: number,
+    body: string
+  ) {
+    super(`HTTP ${status}: ${body.slice(0, 160)}`);
+    this.name = "JudgeHttpError";
+  }
+}
 
 export type JudgeResponse = {
   calls: JudgeToolCall[];
@@ -114,7 +149,9 @@ export function createOpenAiJudge(opts: {
     try {
       const reqBody = JSON.stringify({
         model: opts.model,
-        messages: req.messages.map(toWireMessage),
+        messages: (req.camera ? withCamera(req.messages, req.camera) : req.messages).map(
+          toWireMessage
+        ),
         tools: req.tools,
         ...SAMPLING,
         ...THINKING,
@@ -129,7 +166,7 @@ export function createOpenAiJudge(opts: {
        * rooms, whose judges share the directory.
        */
       const dumpDir = process.env.CEREBELLUM_DUMP_UNDERSTAND_DIR;
-      const stamp = `${Date.now()}-${randomUUID()}`;
+      const stamp = req.dumpStamp ?? `${Date.now()}-${randomUUID()}`;
       const dump = (suffix: string, body: Promise<string> | string): void => {
         if (!dumpDir) return;
         void Promise.all([import("node:fs/promises"), body])
@@ -149,7 +186,7 @@ export function createOpenAiJudge(opts: {
       if (!res.ok) {
         const text = await res.text();
         dump("understand-response", text);
-        throw new Error(`HTTP ${res.status}: ${text.slice(0, 160)}`);
+        throw new JudgeHttpError(res.status, text);
       }
       let received: ChoiceBody | undefined;
       try {
@@ -171,7 +208,7 @@ export function createOpenAiJudge(opts: {
 }
 
 /** Preserve the model's raw argument JSON so replayed calls match their tool results. */
-export function toWireMessage(message: JudgeMessage): Record<string, unknown> {
+export function toWireMessage(message: JudgeRequestMessage): Record<string, unknown> {
   if (message.role !== "assistant" || !message.tool_calls?.length) return { ...message };
   return {
     ...message,

@@ -61,7 +61,14 @@ import type { Timeline, TimelineEntry, VoiceEntry } from "../timeline";
 import { stripTranscriptLabels } from "../../wake/room-record";
 import { mapTurn, type MappedInterval } from "./adapter";
 import { buildCarrier } from "./carrier";
-import type { JudgeFn, JudgeMessage, JudgeToolCall } from "./client";
+import {
+  JudgeHttpError,
+  type JudgeFn,
+  type JudgeMessage,
+  type JudgeRequest,
+  type JudgeResponse,
+  type JudgeToolCall
+} from "./client";
 import {
   estimatePromptTokens,
   JUDGE_HIGH_WATERMARK,
@@ -71,6 +78,7 @@ import {
 import { isHistoryOnArrival, renderKnowledge, renderTurn } from "./slice";
 import { closedMembers } from "./early";
 import { buildToolSchemas, parseTurn, type Action, type RecordRow } from "./tools";
+import type { RequestPicture } from "../../sight/wording";
 
 /** The brain-state line beside the notes. Prompt text, so it is injected; absent, no line. */
 export type MindLine = (mind: { step?: string; elapsedMs: number }) => string;
@@ -92,7 +100,24 @@ export type JudgeLoopDeps = {
    * the interval's effect will ride, `afterMs` the time since the call was sent. Called at most once
    * per call, before `apply`; whether the filler plays now is the caller's rule.
    */
-  earlyFiller?: (carrier: VoiceEntry, say: string, afterMs: number) => void;
+  earlyFiller?: (
+    carrier: VoiceEntry,
+    say: string,
+    afterMs: number,
+    interval: readonly VoiceEntry[]
+  ) => void;
+  /**
+   * Sight, for a room that has it: called once per request, with the interval's last utterance,
+   * before the request is sent. `picture` goes into the request (`sight/wording.ts`); without one
+   * the request is exactly what it is without sight. `dumpStamp` names the request's dump. The
+   * picture is awaited after the gate closes, so the carrier is still built before the first await.
+   */
+  visual?: (carrier: VoiceEntry) => {
+    dumpStamp: string;
+    picture?: Promise<RequestPicture | undefined>;
+    /** The judge refused the request with its picture; the turn is judged again without it. */
+    onBlindRetry?: (status: number) => void;
+  };
   /** The brain's state, read at render. */
   mind?: () => MindView | null;
   mindLine?: MindLine;
@@ -113,6 +138,9 @@ export type JudgeLoop = {
  * carry the previous wording.
  */
 const FAIL_OPEN_WHY = "understanding layer unavailable; passed through on bare name match";
+
+/** Statuses that say the judge is overloaded, not that it refused this request. */
+const OVERLOADED: ReadonlySet<number> = new Set([429, 503]);
 
 export function createJudgeLoop(deps: JudgeLoopDeps): JudgeLoop {
   const tools = buildToolSchemas();
@@ -288,17 +316,41 @@ export function createJudgeLoop(deps: JudgeLoopDeps): JudgeLoop {
     // finish_reason=length keeps the existing degraded settlement for an actual truncation.
 
     const messages = candidate.messages;
+    const visual = visualFor(interval.at(-1)!);
 
     inFlight = true;
     const invokedAt = performance.now();
-    const onCalls = deps.earlyFiller ? watchFiller(interval.at(-1)!, invokedAt) : undefined;
+    const onCalls = deps.earlyFiller
+      ? watchFiller(interval.at(-1)!, interval, invokedAt)
+      : undefined;
     try {
-      const response = await deps.judge({
+      const camera = visual?.picture ? await cameraFor(visual.picture) : undefined;
+      const request: JudgeRequest = {
         messages,
         tools,
         timeoutMs: deps.timeoutMs,
-        ...(onCalls ? { onCalls } : {})
-      });
+        ...(onCalls ? { onCalls } : {}),
+        ...(visual ? { dumpStamp: visual.dumpStamp } : {})
+      };
+      let response: JudgeResponse;
+      try {
+        response = await deps.judge(camera ? { ...request, camera } : request);
+      } catch (error) {
+        /**
+         * A refusal of the request with its picture (a picture the server cannot decode, an
+         * image input it does not accept; SGLang answers those 400 or 500) is retried once as the
+         * request without sight, so the turn is judged blind instead of degraded. Not retried:
+         * 429 and 503, an overloaded judge that a second request would only load more, and
+         * timeouts and transport failures, which the same request without a picture would meet
+         * again.
+         */
+        if (!camera || !(error instanceof JudgeHttpError) || OVERLOADED.has(error.status)) {
+          throw error;
+        }
+        deps.onLog?.("sight picture refused by the judge, judged blind", { status: error.status });
+        visual?.onBlindRetry?.(error.status);
+        response = await deps.judge({ ...request, dumpStamp: `${visual!.dumpStamp}-blind` });
+      }
       noteUsage(response.usage, candidate);
       deps.onLog?.("judge timing", {
         latencyMs: performance.now() - invokedAt,
@@ -336,6 +388,7 @@ export function createJudgeLoop(deps: JudgeLoopDeps): JudgeLoop {
    */
   function watchFiller(
     carrier: VoiceEntry,
+    interval: readonly VoiceEntry[],
     invokedAt: number
   ): (calls: readonly JudgeToolCall[]) => void {
     let watching = true;
@@ -352,9 +405,34 @@ export function createJudgeLoop(deps: JudgeLoopDeps): JudgeLoop {
       if (say === undefined) return;
       watching = false;
       if (typeof say === "string" && say.trim()) {
-        deps.earlyFiller?.(carrier, say, performance.now() - invokedAt);
+        deps.earlyFiller?.(carrier, say, performance.now() - invokedAt, interval);
       }
     };
+  }
+
+  /** Sight's part of this request. A failure sends the request as it is without sight. */
+  function visualFor(
+    carrier: VoiceEntry
+  ): ReturnType<NonNullable<JudgeLoopDeps["visual"]>> | undefined {
+    if (!deps.visual) return undefined;
+    try {
+      return deps.visual(carrier);
+    } catch (error) {
+      deps.onLog?.("sight request failed, sent without sight", { error: String(error) });
+      return undefined;
+    }
+  }
+
+  /** The request's picture. A failure sends the request as it is without sight. */
+  async function cameraFor(
+    picture: Promise<RequestPicture | undefined>
+  ): Promise<RequestPicture | undefined> {
+    try {
+      return await picture;
+    } catch (error) {
+      deps.onLog?.("sight picture failed, sent without sight", { error: String(error) });
+      return undefined;
+    }
   }
 
   /**

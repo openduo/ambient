@@ -8,6 +8,7 @@
 
 import type {
   AmbientActionKind,
+  AmbientIngressPicture,
   AmbientMind,
   AmbientVoiceSource,
   AmbientTranscriptLine,
@@ -43,6 +44,8 @@ export type PerceivedAction =
         speechText?: string;
         why: string;
         note?: string;
+        /** The brain's annotated copy of the camera picture this turn was judged with. */
+        picture?: AmbientIngressPicture;
       }
     >
   | ActionArm<"stop", { speechText?: never }>;

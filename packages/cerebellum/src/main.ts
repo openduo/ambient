@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 
 import { X509Certificate } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, readFileSync } from "node:fs";
 
 import { startCerebellumServer, type RunningServer } from "./server";
 import path from "node:path";
@@ -30,6 +30,17 @@ import { createVoiceNoteTranscriber, type VoiceNoteTranscriber } from "./voice-n
 import { log } from "./log";
 import { createRealtimeTts } from "./speech/tts-realtime";
 import { createAudioMeter, createUsageLogFactory, meterRealtimeTts, type UsageLog } from "./usage";
+import { readSightConfig, type SightConfig } from "./sight/config";
+import { createSightStore } from "./sight/store";
+import { createFacingCheck } from "./sight/facing";
+import { checkEncoder, createClipWriter } from "./sight/clip";
+import { createSightRoom, type SightRoom } from "./sight/room";
+import { checkScaler, createPictureScaler } from "./sight/scale";
+import { checkVideoTools, createFrameDecoderStart } from "./sight/video";
+import { createFaceLibraryFactory } from "./sight/face-library";
+import { createFaceService } from "./sight/faces";
+import { systemWithCamera } from "./sight/wording";
+import { buildSessionSystemPrompt } from "./understand/session/prompt";
 
 /**
  * Required env. **None has a default.**
@@ -260,6 +271,14 @@ export type CerebellumConfig = {
    * where a half configuration can exist, and the check is needed only there.
    */
   tls?: { certPath: string; keyPath: string };
+  /** Camera pictures for the rooms it names (`sight/config.ts`). Absent: no room has sight. */
+  sight?: SightConfig;
+  /**
+   * Retired sight keys the environment still sets, each with what replaced it
+   * (`RETIRED_SIGHT_KEYS`). Any one turns sight off at start, like a failed vision part; the
+   * service still starts. Absent or empty: none is set.
+   */
+  retiredSightKeys?: ReadonlyArray<readonly [string, string]>;
 };
 
 /**
@@ -358,7 +377,10 @@ export function readConfig(env: MainEnv): CerebellumConfig {
   }
 
   const speechDetector = readSpeechDetector(env, num);
+  const sight = readSightConfig(env);
+  if (sight) refuseDumpsOutsideStore(env, sight);
   refuseRetiredKeys(env);
+  const retiredSightKeys = RETIRED_SIGHT_KEYS.filter(([key]) => env[key] !== undefined);
   const speakerOwner = readSpeakerOwner(env, num);
 
   const speakerSampleFloor = num("CEREBELLUM_SPEAKER_SAMPLE_FLOOR");
@@ -402,8 +424,37 @@ export function readConfig(env: MainEnv): CerebellumConfig {
     ttsInstructions: pickInstructions(env),
     ttsMarkup: pickMarkup(env),
     dataDir: env.CEREBELLUM_DATA_DIR!.trim(),
-    tls: certPath && keyPath ? { certPath, keyPath } : undefined
+    tls: certPath && keyPath ? { certPath, keyPath } : undefined,
+    ...(sight ? { sight } : {}),
+    ...(retiredSightKeys.length > 0 ? { retiredSightKeys } : {})
   };
+}
+
+/**
+ * With sight on, a request dump holds a camera picture, so dumps must live where retention deletes
+ * them and the event log names them: under the sight store. Unset, a request with a picture would
+ * leave no record to label; elsewhere, it would outlive retention.
+ */
+function refuseDumpsOutsideStore(env: MainEnv, sight: SightConfig): void {
+  const dumps = env.CEREBELLUM_DUMP_UNDERSTAND_DIR?.trim();
+  const store = path.resolve(sight.storeDir);
+  // Retention sweeps the whole store: it must never hold the room data (voices, owner templates).
+  const data = env.CEREBELLUM_DATA_DIR?.trim()
+    ? path.resolve(env.CEREBELLUM_DATA_DIR.trim())
+    : null;
+  if (data && (data === store || data.startsWith(store + path.sep))) {
+    throw new Error(
+      `CEREBELLUM_SIGHT_STORE_DIR (${store}) holds CEREBELLUM_DATA_DIR (${data}); the store's ` +
+        `retention would delete speaker voices and owner templates. Give the store its own directory.`
+    );
+  }
+  if (!dumps || !path.resolve(dumps).startsWith(store + path.sep)) {
+    throw new Error(
+      `CEREBELLUM_SIGHT_ROOMS is set, so CEREBELLUM_DUMP_UNDERSTAND_DIR must name a directory ` +
+        `inside CEREBELLUM_SIGHT_STORE_DIR (${store}): request dumps then carry camera pictures, ` +
+        `and only the store's retention deletes them. It is ${dumps ? `"${dumps}"` : "unset"}.`
+    );
+  }
 }
 
 const SPEECH_DETECTOR_KEYS = [
@@ -477,6 +528,20 @@ const RETIRED_KEYS: ReadonlyArray<readonly [string, string]> = [
       "sets the owner check"
   ],
   ["CEREBELLUM_SPEAKER_UTTERANCE_MARGIN", "anonymous per-utterance identification was deleted"]
+];
+
+/**
+ * Keys of deleted sight mechanisms. They belong to vision only, so one still set does not refuse
+ * the start, which would take audio down too: it turns sight off, as a failed vision part does
+ * (`createSightFactory`), and the warning names the key and what replaced it.
+ */
+export const RETIRED_SIGHT_KEYS: ReadonlyArray<readonly [string, string]> = [
+  [
+    "CEREBELLUM_SIGHT_FPS",
+    "the still pictures were deleted; sight takes video only, its rate from " +
+      "CEREBELLUM_SIGHT_VIDEO_FPS and CEREBELLUM_SIGHT_VIDEO_MIN_FPS"
+  ],
+  ["CEREBELLUM_SIGHT_JPEG_QUALITY", "the still pictures were deleted; sight takes video only"]
 ];
 
 function refuseRetiredKeys(env: MainEnv): void {
@@ -697,12 +762,14 @@ export function createVoiceLibraryForRoom(opts: {
  */
 export function createJudgeFactory(
   config: CerebellumConfig,
-  usageFor?: (room: string) => UsageLog
-): (room: string) => ReturnType<typeof createSessionJudge> {
+  usageFor?: (room: string) => UsageLog,
+  sightFor?: (room: string, tenant?: string) => SightRoom | null
+): (room: string, tenant?: string) => ReturnType<typeof createSessionJudge> {
   const judges = new Map<string, ReturnType<typeof createSessionJudge>>();
-  return (room) => {
+  return (room, tenant) => {
     const existing = judges.get(room);
     if (existing) return existing;
+    const sight = sightFor?.(room, tenant) ?? null;
     /** The judge receives current knowledge with each submission; do not snapshot it here. */
     const made = createSessionJudge({
       timeoutMs: config.understandTimeoutMs,
@@ -725,6 +792,7 @@ export function createJudgeFactory(
           : {})
       }),
       now: () => Date.now(),
+      ...(sight ? { sight: sight.judge } : {}),
       onLog: (m, d) => log.info("judge", m, { room, ...d })
     });
     judges.set(room, made);
@@ -758,21 +826,30 @@ export function createPorts(
     voiceLibraryFor: (room: string) => VoiceLibrary;
     /** The room's enrolled owner template, read once per process; null when it has none. */
     ownerTemplateFor: (room: string) => OwnerTemplate | null;
-    judgeFor: (room: string) => ReturnType<typeof createSessionJudge>;
+    judgeFor: (room: string, tenant?: string) => ReturnType<typeof createSessionJudge>;
     uttIdFor: (room: string) => () => string;
     newVoiceDetector: () => Promise<VoiceDetector>;
     usageFor?: (room: string) => UsageLog;
-  }
+    /**
+     * The room's sight, kept for the process like its judge; null for a room without sight. The
+     * tenant keys its face library, and the first connection of the room decides it.
+     */
+    sightFor?: (room: string, tenant?: string) => SightRoom | null;
+  },
+  /** The `open` frame's tenant; absent, the room is its own tenant. */
+  tenant?: string
 ): {
   perception: Perception;
   synthesis: Synthesis;
   transcribeVoiceNote: VoiceNoteTranscriber;
+  sight?: ReturnType<SightRoom["connect"]>;
 } {
   const ears = createMossTranscriber({ url: config.mossUrl, prompt: config.mossPrompt });
   const library = perRoom.voiceLibraryFor(room);
   const ownerTemplate = perRoom.ownerTemplateFor(room);
-  const judge = perRoom.judgeFor(room);
+  const judge = perRoom.judgeFor(room, tenant);
   const usage = perRoom.usageFor?.(room);
+  const sight = perRoom.sightFor?.(room, tenant) ?? null;
   /**
    * Uplink audio is recorded at each segment end and at close rather than per packet: a record per
    * packet would dwarf the audio's own metadata. A crash loses only the audio since the last record.
@@ -804,7 +881,17 @@ export function createPorts(
     // One decoder per room: sharing a stateful decoder contaminates both streams.
     decode: (packet) => {
       audio.packet(packet);
-      return decode(packet);
+      const pcm = decode(packet);
+      // Sight keeps the decoded room audio for its clips; the stream itself is unchanged, and an
+      // error in sight never costs the packet.
+      if (pcm && sight) {
+        try {
+          sight.pcm(pcm);
+        } catch (error) {
+          log.warn("sight", "sight audio tap failed", { room, error: String(error) });
+        }
+      }
+      return pcm;
     },
     /**
      * **One detector per ordered room stream, and the same reasoning as the decoder above, one
@@ -910,7 +997,148 @@ export function createPorts(
     ),
     synthesis: createSynthesis(config, (chars) =>
       usage?.append({ kind: "tts", model: config.ttsModel, chars })
-    )
+    ),
+    ...(sight ? { sight: sight.connect() } : {})
+  };
+}
+
+/**
+ * The rooms' sight, one per configured room for the life of the process, sharing one store and
+ * one clip encoder queue. Refuses to start when the camera wording cannot be placed in the judge's
+ * system prompt: that is the code's own mistake.
+ *
+ * A vision part that fails its start check turns sight off for every room, with one warning that
+ * names the part: a retired sight key still set (`RETIRED_SIGHT_KEYS`), ffmpeg (run, encode,
+ * scale), or its H.264 decode and remux check. The cerebellum then serves every room without
+ * sight: it asks no camera and judges audio-only.
+ *
+ * The face service is not checked at start. It is reached once per picture, so one that is down
+ * at start is the same case as one that fails later: each picture turn waits at most the face
+ * timeout and is judged without face numbers, and the numbers return when the service answers
+ * again.
+ */
+export function createSightFactory(
+  config: CerebellumConfig
+): ((room: string, tenant?: string) => SightRoom | null) | undefined {
+  const sight = config.sight;
+  const retired = config.retiredSightKeys ?? [];
+  if (retired.length > 0) {
+    // Only when sight is configured is vision lost; without it the key acts on nothing.
+    log.warn(
+      "sight",
+      sight
+        ? "sight off for every room: retired sight keys are set; remove them"
+        : "retired sight keys are set and act on nothing; remove them",
+      {
+        part: "retired keys",
+        keys: Object.fromEntries(retired),
+        ...(sight ? { rooms: [...sight.rooms] } : {})
+      }
+    );
+    if (sight) return undefined;
+  }
+  if (!sight) return undefined;
+  systemWithCamera(buildSessionSystemPrompt(), sight.faces !== undefined);
+  /**
+   * Face numbers live beside the voice numbers in the data directory, which the store's retention
+   * never reaches (`refuseDumpsOutsideStore`): a number must outlive the pictures it was drawn on.
+   * One factory serves every room, so rooms of one tenant share one library object (one writer).
+   */
+  const faces = sight.faces
+    ? {
+        config: sight.faces,
+        service: createFaceService({ url: sight.faces.url }),
+        library: createFaceLibraryFactory({
+          dataDir: config.dataDir,
+          calibratedModel: sight.faces.calibratedModel,
+          floor: sight.faces.floor,
+          margin: sight.faces.margin,
+          onLog: (m, d) => log.info("sight", m, d)
+        })
+      }
+    : undefined;
+  let part = "ffmpeg";
+  let encoderStartMs: number;
+  try {
+    accessSync(sight.ffmpegPath, fsConstants.X_OK);
+    encoderStartMs = checkEncoder(sight.ffmpegPath, {
+      width: sight.capture.width,
+      height: sight.capture.height,
+      fps: sight.capture.video.fps
+    });
+    checkScaler(sight.ffmpegPath, sight.capture, sight.decision);
+    part = "ffmpeg H.264 decode check";
+    checkVideoTools(sight.ffmpegPath, sight.capture);
+  } catch (error) {
+    log.warn("sight", `sight off for every room: the ${part} failed its start check`, {
+      part,
+      rooms: [...sight.rooms],
+      error: String(error)
+    });
+    return undefined;
+  }
+  const store = createSightStore({
+    root: sight.storeDir,
+    retentionDays: sight.retentionDays,
+    sweepMs: sight.sweepMs,
+    onLog: (m, d) => log.info("sight", m, d)
+  });
+  store.claim();
+  store.start();
+  const facingCheck = createFacingCheck({ url: sight.d1Url, timeoutMs: sight.d1TimeoutMs });
+  // Scratch space for the encoder sits in the store, so retention also covers what a crash leaves.
+  const writeClip = createClipWriter({
+    ffmpegPath: sight.ffmpegPath,
+    scratchDir: path.join(store.root, ".scratch"),
+    startMs: encoderStartMs
+  });
+  const scalePicture = createPictureScaler({
+    ffmpegPath: sight.ffmpegPath,
+    timeoutMs: config.understandTimeoutMs
+  });
+  // One decoder per video connection; the room bounds each wait on it by the judge's deadline.
+  const startDecoder = createFrameDecoderStart({ ffmpegPath: sight.ffmpegPath });
+  const rooms = new Map<string, SightRoom>();
+  log.info("sight", "sight on", {
+    rooms: [...sight.rooms],
+    capture: sight.capture,
+    decision: sight.decision,
+    encoderStartMs: Math.round(encoderStartMs),
+    store: store.root,
+    faces: sight.faces
+      ? {
+          url: sight.faces.url,
+          model: sight.faces.calibratedModel,
+          timeoutMs: sight.faces.timeoutMs,
+          brain: sight.faces.brain
+        }
+      : null
+  });
+  return (room, tenant) => {
+    if (!sight.rooms.has(room)) return null;
+    const existing = rooms.get(room);
+    if (existing) return existing;
+    const made = createSightRoom({
+      room,
+      ...(tenant !== undefined ? { tenant } : {}),
+      config: sight,
+      understandTimeoutMs: config.understandTimeoutMs,
+      store,
+      facingCheck,
+      writeClip,
+      scalePicture,
+      startDecoder,
+      ...(faces ? { faces } : {}),
+      onLog: (m, d) => log.warn("sight", m, d)
+    });
+    // The tenant in effect for the life of the process: it keys the room's face library.
+    log.info("sight", "room sight ready", {
+      room,
+      tenant: tenant ?? room,
+      horizonMs: made.horizonMs
+    });
+    rooms.set(room, made);
+    return made;
   };
 }
 
@@ -1000,7 +1228,8 @@ export async function main(
     dataDir: config.dataDir,
     onLog: (m, d) => log.warn("usage", m, d)
   });
-  const judgeFor = createJudgeFactory(config, usageFor);
+  const sightFor = createSightFactory(config);
+  const judgeFor = createJudgeFactory(config, usageFor, sightFor);
   const uttIdFor = createUttIdFactory();
   const newVoiceDetector =
     overrides.newVoiceDetector ?? (await createVoiceDetectorFactory(config.sileroModelPath));
@@ -1038,15 +1267,21 @@ export async function main(
     token: config.token,
     heartbeatMs: config.heartbeatMs,
     tls,
-    createPorts: (room) =>
-      createPorts(config, room, {
-        voiceLibraryFor,
-        ownerTemplateFor,
-        judgeFor,
-        uttIdFor,
-        newVoiceDetector,
-        usageFor
-      }),
+    createPorts: (room, tenant) =>
+      createPorts(
+        config,
+        room,
+        {
+          voiceLibraryFor,
+          ownerTemplateFor,
+          judgeFor,
+          uttIdFor,
+          newVoiceDetector,
+          usageFor,
+          ...(sightFor ? { sightFor } : {})
+        },
+        tenant
+      ),
     // A read aloud is metered in the usage of the room it names, like that room's realtime speech.
     readAloud: (room) =>
       createSynthesis(config, (chars) =>

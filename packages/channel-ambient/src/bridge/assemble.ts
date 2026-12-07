@@ -9,6 +9,7 @@ import type {
   AmbientCameraCapture,
   AmbientVideoCapture,
   AmbientEdgeKind,
+  AmbientIngressPicture,
   AmbientAttachment,
   AmbientAttachmentName,
   AmbientPlace,
@@ -16,6 +17,7 @@ import type {
   AmbientTranscriptLine,
   AmbientSurface,
   AmbientVoiceSource,
+  CereDownlinkFrame,
   EdgeUplinkFrame,
   MediaFrameError,
   MessageFailureReason,
@@ -49,9 +51,12 @@ import {
 } from "./cere-client";
 import { transcribeViaEndpoint, type TranscriptionEndpoint } from "./asr-client";
 import { createDeliveryQueue } from "./delivery-queue";
+import { buildCameraBlock } from "./room-context";
+import type { SightCache } from "./sight-cache";
 import { requestSynthesis, type SynthesisRequest, type SynthesisStream } from "./synth-client";
 import { EdgeHub, type EdgeConn } from "./edge-hub";
 import { BridgeRuntime, type BrainOutputRef, type Scheduler } from "./runtime";
+import { ingressPictureOf } from "./translate";
 import type { BridgeRoomStore } from "./room-store";
 import type { BridgeTuning } from "./tuning";
 
@@ -76,6 +81,8 @@ export type BridgeRoomRef = {
   roomId: string;
   sessionKey: string;
   cwdAbs: string;
+  /** The descriptor's `tenant`. Absent: the room is its own tenant. */
+  tenant?: string;
 };
 
 export type LiveTranscriptRow = AmbientTranscriptLine & { utt_id: string };
@@ -117,6 +124,16 @@ export type BridgeDeps = {
   /** Test seam for the transcription endpoint. */
   fetch?: typeof fetch;
   tuning: BridgeTuning;
+  /**
+   * The room's camera cache: every relayed video chunk, and the pictures of each ingress the brain
+   * is given. Absent: video is relayed and not kept, and an ingress's picture is not passed on.
+   */
+  sight?: SightCache;
+  /**
+   * Neither the kind doctrine nor the room's descriptor mentions `<ambient-camera>`: an install from
+   * before the block, so the camera block explains itself.
+   */
+  explainCamera: boolean;
   scheduler?: Scheduler;
   now?: () => number;
   /** Echo persisted transcripts with their utterance id so pages can reconcile cold/live overlap. */
@@ -311,6 +328,87 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
     delivery.remove(id);
     log("message failed", { id, reason });
     hub.broadcast({ type: "message", id, state: "failed", reason });
+  }
+
+  /** The last brain hand-off made or being prepared; the next one is made after it. */
+  let handoff: Promise<void> = Promise.resolve();
+
+  /**
+   * Pictures announced by an ingress (`picture_follows`), by utterance, until that ingress's brain
+   * hand-off has its own. The picture frame follows its ingress on the same link, so one not here
+   * by the next `action` frame, a missed heartbeat or the link's close will not come: the ingress
+   * goes without.
+   */
+  const announced = new Map<
+    string,
+    {
+      picture: Promise<AmbientIngressPicture | null>;
+      settle: (picture: AmbientIngressPicture | null) => void;
+      settled: boolean;
+    }
+  >();
+
+  function announce(uttId: string): void {
+    let settle: (picture: AmbientIngressPicture | null) => void = () => {};
+    const picture = new Promise<AmbientIngressPicture | null>((resolve) => (settle = resolve));
+    const entry = {
+      picture,
+      settled: false,
+      settle: (value: AmbientIngressPicture | null) => {
+        entry.settled = true;
+        settle(value);
+      }
+    };
+    announced.set(uttId, entry);
+  }
+
+  /** Every announced picture still missing will not come: its ingress goes without it. */
+  function giveUpAnnounced(why: string): void {
+    for (const [uttId, entry] of announced) {
+      if (entry.settled) continue;
+      log("ingress picture did not follow, ingress sent without it", { uttId, why });
+      entry.settle(null);
+    }
+  }
+
+  function receivePicture(frame: Extract<CereDownlinkFrame, { ev: "ingress_picture" }>): void {
+    const entry = announced.get(frame.utt_id);
+    if (!entry || entry.settled) {
+      log("ingress picture not announced, dropped", { uttId: frame.utt_id });
+      return;
+    }
+    let picture: AmbientIngressPicture | null;
+    try {
+      picture = ingressPictureOf(frame);
+    } catch {
+      picture = null;
+    }
+    if (!picture)
+      log("ingress picture malformed, ingress sent without it", { uttId: frame.utt_id });
+    entry.settle(picture);
+  }
+
+  /**
+   * Keep an ingress's camera picture as key frames and say where they are. A picture that cannot
+   * be kept is not passed on: the brain is never pointed at a file that is not there.
+   */
+  async function keepCamera(
+    picture: AmbientIngressPicture
+  ): Promise<{ labelled: string; block: string } | null> {
+    if (!deps.sight) return null;
+    try {
+      const kept = await deps.sight.keepKeyframe(picture);
+      if (!kept.raw) log("sight raw picture not kept, key frame without it", { at: picture.at });
+      return {
+        labelled: kept.labelled,
+        block: buildCameraBlock({ at: picture.at, raw: kept.raw, explain: deps.explainCamera })
+      };
+    } catch (error) {
+      logError("sight key frame not kept, ingress sent without its picture", {
+        error: String(error)
+      });
+      return null;
+    }
   }
 
   /** Typed text reaches the judge only while a cerebellum epoch is open; otherwise via `open`. */
@@ -655,13 +753,26 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
             askKeyFrame();
             return;
           }
+          if (frame.ev === "ingress_picture") {
+            receivePicture(frame);
+            return;
+          }
+          if (frame.ev === "action") {
+            giveUpAnnounced("next action");
+            if (frame.action === "ingress" && frame.picture_follows === true)
+              announce(frame.utt_id);
+          }
           runtime.onCerebellumFrame(frame);
         },
         onAudio: (packet) => runtime.forwardDownlink(packet),
         // Perception must distinguish dropped speech from silence.
         onUplinkGap: (ms) => cere?.send({ ev: "gap", ms }),
+        // A link that missed its heartbeat sends nothing more, though its close may take a while.
+        onStall: () => giveUpAnnounced("heartbeat missed"),
         onDisconnect: () => {
           // A dead link cannot settle a waiting room utterance; it must not block later inputs.
+          giveUpAnnounced("link closed");
+          announced.clear();
           delivery.dropRoom();
           runtime.onCerebellumDisconnect();
           tellEdgesCerebellum(false);
@@ -705,39 +816,72 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
       }
     },
     brain: {
-      ingress: async ({ text, note, reminder, attachments, messageId, reportId }) => {
-        // The cerebellum's reminder follows the input: it is the last text the brain reads.
-        const parts = [note, text.trim() ? text : null, reminder].filter(
-          (part): part is string => !!part
-        );
-        const withContext = parts.length ? parts.join("\n\n") : text;
-        const params = deps.buildIngressParams({
-          roomId: room.roomId,
-          sessionKey: room.sessionKey,
-          cwdAbs: room.cwdAbs,
-          text: withContext,
-          ...(messageId ? { messageId } : {}),
-          ...(reportId ? { reportId } : {}),
-          ...(attachments?.length
-            ? { attachments: attachments.map(({ path, mime }) => ({ path, mime })) }
-            : {})
+      // A call waiting for its picture has not left: the runtime learns when it does.
+      reportsSent: true,
+      ingress: async (
+        { uttId, text, note, reminder, attachments, messageId, reportId },
+        onSent
+      ) => {
+        const follows = announced.get(uttId);
+        // Handed to the daemon in the order the runtime made the calls: a call whose picture is
+        // still arriving or being written holds back the ones after it, and none waits for an
+        // answer.
+        const dispatched = handoff.then(async () => {
+          const picture = follows ? await follows.picture : null;
+          if (follows && announced.get(uttId) === follows) announced.delete(uttId);
+          const camera = picture ? await keepCamera(picture) : null;
+          // The camera block describes the moment of the input, so it sits right before it. The
+          // cerebellum's reminder follows the input: it is the last text the brain reads.
+          const parts = [note, camera?.block, text.trim() ? text : null, reminder].filter(
+            (part): part is string => !!part
+          );
+          const withContext = parts.length ? parts.join("\n\n") : text;
+          const files = [
+            ...(attachments ?? []).map(({ path, mime }) => ({ path, mime })),
+            ...(camera ? [{ path: camera.labelled, mime: "image/jpeg" }] : [])
+          ];
+          const params = deps.buildIngressParams({
+            roomId: room.roomId,
+            sessionKey: room.sessionKey,
+            cwdAbs: room.cwdAbs,
+            text: withContext,
+            ...(messageId ? { messageId } : {}),
+            ...(reportId ? { reportId } : {}),
+            ...(files.length ? { attachments: files } : {})
+          });
+          // Boxed, so the line moves on when the call is made, not when it answers.
+          onSent?.();
+          return { call: deps.ingress(params) };
         });
-        const result = await deps.ingress(params);
-        return result.event_id;
+        handoff = dispatched.then(
+          () => undefined,
+          () => undefined
+        );
+        const { call } = await dispatched;
+        return (await call).event_id;
       },
       cancel: async () => {
         /**
          * Same source identity as the room's ingress. The daemon replies with a receipt record;
-         * the gateway keeps it off the room (`takeCommandReceipt`).
+         * the gateway keeps it off the room (`takeCommandReceipt`). It takes its place in the
+         * hand-off line, so it cannot overtake an input handed over before it.
          */
         cancelsInFlight += 1;
         try {
-          const reply = await deps.command({
-            session_key: room.sessionKey,
-            command: "/cancel",
-            source_kind: AMBIENT_SOURCE_KIND,
-            channel_id: ambientChannelId(room.roomId)
-          });
+          const dispatched = handoff.then(() => ({
+            call: deps.command({
+              session_key: room.sessionKey,
+              command: "/cancel",
+              source_kind: AMBIENT_SOURCE_KIND,
+              channel_id: ambientChannelId(room.roomId)
+            })
+          }));
+          handoff = dispatched.then(
+            () => undefined,
+            () => undefined
+          );
+          const { call } = await dispatched;
+          const reply = await call;
           const outboxId = (reply as { outbox_id?: unknown } | null)?.outbox_id;
           if (typeof outboxId === "string" && !receiptsEarly.delete(outboxId))
             receiptsDue.add(outboxId);
@@ -798,6 +942,7 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
     lastOpenKey = key;
     runtime.openCerebellum({
       room: room.roomId,
+      ...(room.tenant !== undefined ? { tenant: room.tenant } : {}),
       edge: master?.edge ?? "web",
       context: store.recentConversation(EPOCH_SILENCE_MS, Date.now())
     });
@@ -926,9 +1071,13 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
     relayVideo(chunk, on.capture);
   }
 
-  /** The relay to the cerebellum: one chunk, as binary parts on the video lane. */
+  /**
+   * The relay to the cerebellum: one chunk, as binary parts on the video lane. The room's sight
+   * cache keeps what is relayed, so it stops when the relay stops.
+   */
   function relayVideo(chunk: VideoChunk, capture: AmbientCameraCapture): void {
     cere?.video(chunk, videoBacklogBytes(capture.video));
+    deps.sight?.keepVideo(chunk);
   }
 
   /**
@@ -1003,6 +1152,7 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
   return {
     start(): void {
       cere?.start();
+      deps.sight?.start();
       bridgeClosed = false;
       const patrol = (): void => {
         if (bridgeClosed) return;
@@ -1016,7 +1166,10 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
       bridgeClosed = true;
       cancelLease?.();
       cancelLease = null;
+      giveUpAnnounced("bridge closed");
+      announced.clear();
       cere?.stop();
+      deps.sight?.stop();
     },
 
     attachEdge(socket: BridgeEdgeSocket, options = {}): BridgeEdgePort {

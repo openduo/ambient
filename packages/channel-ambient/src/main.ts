@@ -13,7 +13,9 @@ import { createAmbientBridge } from "./bridge/assemble";
 import { assertEncryptedUrl } from "./bridge/cere-client";
 import { createCerebellumChoice } from "./bridge/cerebellum-choice";
 import { createBridgeRoomStore } from "./bridge/room-store";
+import { createSightCache, readSightCacheConfig } from "./bridge/sight-cache";
 import { readBridgeTuning } from "./bridge/tuning";
+import { checkFrameDecoder, createFrameDecoder, type FrameDecoder } from "./bridge/video-frame";
 import { sharedIngressBuilder } from "./server/ingress-singleton";
 import { log, setLogLevel } from "./log";
 import { runRoomVerb } from "./verbs/room";
@@ -109,6 +111,29 @@ export async function main(): Promise<void> {
     : undefined;
   if (transcription) log.info(TAG, "transcription endpoint", { host: new URL(asrUrl).host });
 
+  /**
+   * Optional: the ffmpeg that decodes the raw picture of an ingress's turn from the room's video.
+   * Unset, a turn names no raw picture. Checked now: an ffmpeg that fails the check is treated as
+   * unset, with one warning naming it and what is lost. It serves only the brain's raw pictures,
+   * so the start is not refused, and the camera relay, the cache and the cerebellum's labelled
+   * picture stay as they are with none set.
+   */
+  const sightFfmpeg = process.env.AMBIENT_SIGHT_FFMPEG?.trim() || "";
+  let decodeFrame: FrameDecoder | undefined;
+  if (sightFfmpeg) {
+    try {
+      checkFrameDecoder(sightFfmpeg);
+      decodeFrame = createFrameDecoder(sightFfmpeg);
+      log.info(TAG, "sight frame decoder", { ffmpeg: sightFfmpeg });
+    } catch (error) {
+      log.warn(TAG, "AMBIENT_SIGHT_FFMPEG failed its start check: the brain gets no raw pictures", {
+        part: "AMBIENT_SIGHT_FFMPEG",
+        ffmpeg: sightFfmpeg,
+        error: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+
   // The output exists before the gateway for a reason, not style: `createAmbientGateway` can emit
   // events while constructing rooms, before `httpServer` exists. Closing over it directly hits
   // the TDZ and crashes during startup. The no-op covers room construction; real broadcast replaces
@@ -128,8 +153,10 @@ export async function main(): Promise<void> {
         cwdAbs,
         instanceDir,
         cerebellum,
+        tenant,
         tenantNotesPath,
         explainPlayback,
+        explainCamera,
         store,
         kindFrontmatter,
         onTranscript
@@ -153,6 +180,12 @@ export async function main(): Promise<void> {
               `basis for the ones already derived, so copy those.`
           );
         }
+        let sightCache;
+        try {
+          sightCache = readSightCacheConfig(kindFrontmatter);
+        } catch (error) {
+          die((error as Error).message);
+        }
         let link;
         try {
           link = cerebellumFor(roomId, cerebellum);
@@ -162,7 +195,7 @@ export async function main(): Promise<void> {
         const roomStore = createBridgeRoomStore({ store });
         roomStore.onPersisted((rows) => pusher?.onRows(roomId, rows));
         return createAmbientBridge({
-          room: { roomId, sessionKey, cwdAbs },
+          room: { roomId, sessionKey, cwdAbs, ...(tenant !== undefined ? { tenant } : {}) },
           inboxDir: path.join(runtimeInfo.work_dir, "inbox"),
           store: roomStore,
           ingress: (params) => client.ingress(params),
@@ -179,6 +212,14 @@ export async function main(): Promise<void> {
           ...(link ? { cerebellum: link } : {}),
           ...(transcription ? { transcription } : {}),
           tuning: tuning.tuning,
+          // Only a room whose cerebellum asks for the camera ever receives video to keep.
+          sight: createSightCache({
+            dir: path.join(instanceDir, "sight"),
+            config: sightCache,
+            ...(decodeFrame ? { decodeFrame } : {}),
+            onLog: (message, detail) => log.info("ambient-sight", message, detail)
+          }),
+          explainCamera,
           onTranscript,
           onLog: (message, detail) => log.info("ambient-bridge", message, detail),
           onError: (message, detail) => log.error("ambient-bridge", message, detail)

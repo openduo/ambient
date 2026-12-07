@@ -207,19 +207,23 @@ no file of that name is already there, so an upgrade never overwrites an edited 
 built bundle straight from a checkout installs nothing, so put the file at
 `<kernel_dir>/config/ambient.md` yourself.
 
-An install from before this version keeps its old `config/ambient.md`. Copy two things from the
+An install from before this version keeps its old `config/ambient.md`. Copy three things from the
 shipped file into it:
 
 - where the input and `<ambient-reminder>` sit: the sentence that opens the block list, and the
   paragraph that starts "The input of this turn";
-- the `<ambient-room-context>` item, which now says what `raw` is.
+- the `<ambient-room-context>` item, which now says what `raw` is;
+- the `<ambient-camera>` item.
 
-Deploy the cerebellum before the channel. To roll the cerebellum back, roll the channel back first: a new
+Until then the camera block explains itself. The channel looks for `<ambient-camera>` in the kind
+config and in each room descriptor once, at start: restart it after editing either. Deploy the
+cerebellum before the channel. To roll the cerebellum back, roll the channel back first: a new
 channel with an old cerebellum leaves "What follows this block is the request" as the last text of
 the turn.
 
-Tenant notes change the doctrine too. An installed kind config is never overwritten, so copy these
-sentences from the shipped file into it, in place of the old ones where there are old ones:
+Face numbers shared by a tenant's rooms (9b) change the doctrine too. An installed kind config is
+never overwritten, so copy these sentences from the shipped file into it, in place of the old ones
+where there are old ones:
 
 - in the speaker-label rules, the item that replaces "Who is who lives only in the room notes":
 
@@ -228,6 +232,15 @@ sentences from the shipped file into it, in place of the old ones where there ar
     and how to write them): voice numbers belong to this room alone. When you recognise someone, write
     one line saying who a number is. Voiceprints only assign numbers; recognising people is your job,
     and the code never merges two numbers by itself.
+  ```
+
+- in the face-label rules, the item that replaces "When you recognise who a face number is, write
+  one line in the room notes":
+
+  ```text
+  - Face numbers are shared by every room of the tenant: `f2` here is `f2` in each of them. When you
+    recognise who a face number is, write one line in the tenant notes, not the room notes.
+    Recognising people is your job; the code never merges or names numbers.
   ```
 
 - in the block list, after the `<ambient-room-notes>` item:
@@ -242,7 +255,7 @@ sentences from the shipped file into it, in place of the old ones where there ar
 
   ```text
   - Belongs there: who a voice number `V<n>` is, words this room often mishears, standing requests
-    people in the room have made of you. Who people are goes in the tenant notes.
+    people in the room have made of you. Who a face number is goes in the tenant notes.
   ```
 
 - after the room notes section:
@@ -251,16 +264,16 @@ sentences from the shipped file into it, in place of the old ones where there ar
   The tenant notes are who people are, for every room of the tenant: one Markdown file that only you
   write.
 
-  - Belongs there: who people are, as it holds in every room of the tenant. The room's own state
-    stays in the room notes, and so does who a voice number is: voice numbers are room-local.
+  - Belongs there: who a face number `f<n>` is. The room's own state stays in the room notes, and so
+    does who a voice number is: voice numbers are room-local.
   - Write it as you write the room notes: one line at a time, fix a wrong line where it is, and create
     the file when it does not exist.
   - Keep it short: the whole file is sent every time, so each extra line costs money and dilutes the
     real knowledge.
   ```
 
-Until then the brain is given the tenant notes path in its block, but the old doctrine does not say
-what belongs there.
+Until then the brain is given the tenant notes path in its block, but the old doctrine still sends
+who a face number is to the room notes, where the tenant's other rooms never see it.
 
 Playback reports change the doctrine as well. Copy this item from the shipped file into the block
 list, in place of the old `<tts_skipped/>` / `<tts_interrupted/>` item:
@@ -329,6 +342,9 @@ Known gaps, recorded and not handled:
   answer's row, for one receipt round trip.
 - A hush folds a report still waiting to be sent into its own. When that report's earlier call did
   reach the daemon, its lines reach the brain a second time, under the hush report's key.
+- With sight on, `/cancel` takes its place in the hand-off line that keeps inputs in order while
+  their pictures arrive, so a hush's `/cancel` can wait behind an ingress whose picture is still
+  arriving.
 
 A missing kind config is recorded under `config_issues` and then refuses startup, because the
 `bridge:` block below has no defaults to fall back to.
@@ -410,15 +426,23 @@ knowledge file, `notes.md`, lives in the
 same directory; the agent writes it, code only reads it, and it is re-read on every turn so an edit
 applies without a restart.
 
-`tenant: <name>` puts the room in a tenant: rooms of one tenant share one tenant notes file,
-`<runtime_dir>/var/channels/ambient/tenants/<tenant>/people.md`, where the agent writes who people
-are. Like `notes.md` it is re-read on every turn, and the cerebellum's judge receives it ahead of the
-room notes, which follow under `### This room only`. The name follows the room id rule
-(`[A-Za-z0-9_-]+`), since it names that directory; any other value refuses startup. A room without
-`tenant` is its own tenant: its tenant notes are `tenants/<room_id>/people.md`. Voice numbers stay
-per room either way. Two tenants that differ only in case, or a tenant spelled like the id of a
-room without `tenant`, would share one file on a case-insensitive disk: the channel refuses to start
-and names the rooms.
+`tenant: <name>` puts the room in a tenant: rooms of one tenant share face numbers (the
+cerebellum keeps one face library per tenant) and one tenant notes file,
+`<runtime_dir>/var/channels/ambient/tenants/<tenant>/people.md`, where the agent writes who a face
+number is. Like `notes.md` it is re-read on every turn, and the cerebellum's judge receives it
+ahead of the room notes, which follow under `### This room only`. The name follows the room id rule (`[A-Za-z0-9_-]+`), since it names that directory; any
+other value refuses startup. A room without `tenant` is its own tenant: its face library is the one
+it had, and its tenant notes are `tenants/<room_id>/people.md`. Voice numbers stay per room either
+way. Rooms of one tenant must be served by one cerebellum process: the library is shared inside a
+process, and two processes would each write the same tenant file. The channel sends the tenant to
+the cerebellum on `open`, and a cerebellum keeps the tenant a room first opened with until it
+restarts. A running channel redials a stopped cerebellum at once, so set or change a tenant with
+both stopped: stop the channel and the cerebellum, edit the descriptors, start the cerebellum, then
+the channel. The cerebellum's `room sight ready` line names the tenant in effect for each room (the
+room's own name when it has none); `connection opened` only shows what the channel sent. Moving
+rooms that already have face numbers into one tenant needs their libraries merged first (9b).
+Two tenants that differ only in case, or a tenant spelled like the id of a room without `tenant`,
+would share one file on a case-insensitive disk: the channel refuses to start and names the rooms.
 
 The Markdown body of `descriptor.md` is the daemon's instance prompt for that room: the brain reads
 it after the kind prompt (`config/ambient.md`'s body). It is the place for a room whose replies are
@@ -544,18 +568,19 @@ exported in the shell that runs `duoduo` wins over the file. The CLI strips anyt
 package manifest's allowlist before starting the plugin, so a variable spelled right but missing
 from that list simply never arrives:
 
-| variable                       | required                | meaning                                                                                                                                                                                                                                                                                                      |
-| ------------------------------ | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `AMBIENT_HTTP_PORT`            | yes                     | the capture page's port. No default, deliberately: a default lets two instances collide silently.                                                                                                                                                                                                            |
-| `AMBIENT_CEREBELLUM_URL`       | for a room that uses it | the cerebellum's WebSocket URL. Must be `wss://`, or `ws://` to a loopback host for local debugging. Not needed when every room says `cerebellum: none`; a room that uses the default cerebellum without it refuses the start.                                                                               |
-| `AMBIENT_CEREBELLUM_TOKEN`     | with the URL            | the Bearer token the cerebellum expects. Must equal its `CEREBELLUM_TOKEN`. Set together with the URL or not at all.                                                                                                                                                                                         |
-| `AMBIENT_CEREBELLUM_ALT_URL`   | no                      | a second cerebellum's WebSocket URL, for the rooms whose descriptor says `cerebellum: alt`. The same scheme rule as `AMBIENT_CEREBELLUM_URL`; a URL that breaks it turns the alternate off with a warning.                                                                                                   |
-| `AMBIENT_CEREBELLUM_ALT_TOKEN` | with the alternate URL  | the Bearer token that cerebellum expects. Set together with its URL or not at all; one without the other turns the alternate off with a warning.                                                                                                                                                             |
-| `AMBIENT_HTTP_HOSTS`           | no                      | comma-separated extra hostnames admitted in the `Host` header. Needed for a reverse proxy; see 5a.                                                                                                                                                                                                           |
-| `AMBIENT_HTTP_ORIGINS`         | no                      | comma-separated extra browser origins. Needed for the same proxy; see 5a.                                                                                                                                                                                                                                    |
-| `AMBIENT_TRANSCRIBE_URL`       | no                      | full URL of an OpenAI-compatible transcription endpoint (e.g. `https://host/v1/audio/transcriptions`) that transcribes every voice message instead of the cerebellum. Set with `AMBIENT_TRANSCRIBE_MODEL`. Must be `https://`, or `http://` to a loopback host, because it carries room audio and the token. |
-| `AMBIENT_TRANSCRIBE_MODEL`     | with the URL            | the `model` field sent to that endpoint.                                                                                                                                                                                                                                                                     |
-| `AMBIENT_TRANSCRIBE_TOKEN`     | no                      | Bearer token for that endpoint, when it needs one.                                                                                                                                                                                                                                                           |
+| variable                       | required                | meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------ | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AMBIENT_HTTP_PORT`            | yes                     | the capture page's port. No default, deliberately: a default lets two instances collide silently.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `AMBIENT_CEREBELLUM_URL`       | for a room that uses it | the cerebellum's WebSocket URL. Must be `wss://`, or `ws://` to a loopback host for local debugging. Not needed when every room says `cerebellum: none`; a room that uses the default cerebellum without it refuses the start.                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `AMBIENT_CEREBELLUM_TOKEN`     | with the URL            | the Bearer token the cerebellum expects. Must equal its `CEREBELLUM_TOKEN`. Set together with the URL or not at all.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `AMBIENT_CEREBELLUM_ALT_URL`   | no                      | a second cerebellum's WebSocket URL, for the rooms whose descriptor says `cerebellum: alt`. The same scheme rule as `AMBIENT_CEREBELLUM_URL`; a URL that breaks it turns the alternate off with a warning.                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `AMBIENT_CEREBELLUM_ALT_TOKEN` | with the alternate URL  | the Bearer token that cerebellum expects. Set together with its URL or not at all; one without the other turns the alternate off with a warning.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `AMBIENT_HTTP_HOSTS`           | no                      | comma-separated extra hostnames admitted in the `Host` header. Needed for a reverse proxy; see 5a.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `AMBIENT_HTTP_ORIGINS`         | no                      | comma-separated extra browser origins. Needed for the same proxy; see 5a.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `AMBIENT_TRANSCRIBE_URL`       | no                      | full URL of an OpenAI-compatible transcription endpoint (e.g. `https://host/v1/audio/transcriptions`) that transcribes every voice message instead of the cerebellum. Set with `AMBIENT_TRANSCRIBE_MODEL`. Must be `https://`, or `http://` to a loopback host, because it carries room audio and the token.                                                                                                                                                                                                                                                                                                                    |
+| `AMBIENT_TRANSCRIBE_MODEL`     | with the URL            | the `model` field sent to that endpoint.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `AMBIENT_TRANSCRIBE_TOKEN`     | no                      | Bearer token for that endpoint, when it needs one.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `AMBIENT_SIGHT_FFMPEG`         | no                      | path to an ffmpeg on this host. A room whose cerebellum asks for H.264 video names, with each ingress picture, the raw frame decoded from the room's video with it; unset, such a turn names no raw frame, and the brain gets the cerebellum's labelled picture only. Checked at start: an ffmpeg that cannot decode H.264 to PNG is treated as unset, with one warning, `AMBIENT_SIGHT_FFMPEG failed its start check: the brain gets no raw pictures`, and the ffmpeg's error. Camera asks, the video relay and the labelled picture go on as with none set. To get the raw frames, repair the ffmpeg and restart the channel. |
 
 `ALADUO_LOG_LEVEL` accepts `debug`, `info`, `warn` or `error`.
 
@@ -975,13 +1000,14 @@ cerebellum runs from source.
 
 The room's durable state is small and worth knowing before you move anything:
 
-| state                            | where                                                                   | losing it costs                                                                |
-| -------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| anonymous speaker numbers        | `$CEREBELLUM_DATA_DIR/speaker-voices/`                                  | every voice is renumbered from scratch on the next restart                     |
-| usage records                    | `$CEREBELLUM_DATA_DIR/usage/<room hash>/<date>.jsonl`                   | the record of what each room cost upstream; nothing else                       |
-| the room's transcript and IM log | `<runtime_dir>/var/channels/ambient-<room_id>/`, one JSONL file per day | the page's history, and the judge's cold-start context                         |
-| the room's long-term knowledge   | `notes.md` in that same directory                                       | everything the agent learned about who is who in this room                     |
-| who people are                   | `<runtime_dir>/var/channels/ambient/tenants/<tenant>/people.md`         | everything the agent learned about who people are, in every room of the tenant |
+| state                            | where                                                                                                             | losing it costs                                                      |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| anonymous speaker numbers        | `$CEREBELLUM_DATA_DIR/speaker-voices/`                                                                            | every voice is renumbered from scratch on the next restart           |
+| usage records                    | `$CEREBELLUM_DATA_DIR/usage/<room hash>/<date>.jsonl`                                                             | the record of what each room cost upstream; nothing else             |
+| the room's transcript and IM log | `<runtime_dir>/var/channels/ambient-<room_id>/`, one JSONL file per day                                           | the page's history, and the judge's cold-start context               |
+| the room's long-term knowledge   | `notes.md` in that same directory                                                                                 | everything the agent learned about who is who in this room           |
+| anonymous face numbers           | `$CEREBELLUM_DATA_DIR/face-library/<sha256(tenant)[:16]>.json`, the room standing for the tenant when it has none | every face is renumbered, and the tenant notes name the wrong people |
+| who a face number is             | `<runtime_dir>/var/channels/ambient/tenants/<tenant>/people.md`                                                   | everything the agent learned about whose face is which               |
 
 ## 8. Troubleshooting
 
@@ -1230,7 +1256,7 @@ channel serves a client-API major to the apps and the room page. Upgrade in this
 
 Between steps 1 and 2 the room cannot hear when the wire majors differ. Between steps 2 and 3 an
 app that does not offer `media` keeps its audio but sends no camera (`vision_off` `unframed`).
-Keep both gaps short.
+Keep both gaps short. With sight, the sight env edit belongs to step 1 (9a).
 
 Upgrading from a channel without device tokens (client API 1) also locks every client out until it
 is paired, because an installed kind config has no `auth` key and a missing key means on. Right
@@ -1250,6 +1276,211 @@ What each mismatch looks like:
 
 `api` on `ready` is a major: it changes only with an incompatible client-API change. There is no
 minimum-build table and no server-side version policy.
+
+After any restart of a cerebellum with sight, including a host reboot, check its log for
+`sight off`: a vision part that failed its start check (an ffmpeg without the H.264 decoder, say)
+turns sight off until the next start, so restart the cerebellum once that part is repaired. The
+face service is not checked at start: while it is down, sight stays on, each picture turn waits at
+most `CEREBELLUM_SIGHT_FACE_TIMEOUT_MS` and is judged without face numbers, and the numbers return
+by themselves when the service answers again.
+
+### 9a. Sight in the wire major 4 upgrade
+
+Section 2 says why the wire major is 4 and that only a release's last commit is deployable, which
+holds for this branch's tip too; section 9 gives the order. Sight adds two things to its steps.
+
+1. **Step 1, the cerebellum: edit its sight env file and restart it on the new code at once**, as
+   one step. Put the new code in place first, then edit the file, then restart. The old cerebellum
+   requires the keys this edit removes: if it restarts between the edit and the new code, it
+   refuses to start.
+   - The edit (`services/cerebellum/sight.env.example` lists every key): delete
+     `CEREBELLUM_SIGHT_FPS` and `CEREBELLUM_SIGHT_JPEG_QUALITY`, and set every
+     `CEREBELLUM_SIGHT_VIDEO_*` key; `CEREBELLUM_SIGHT_VIDEO_MIN_FPS` may stay empty, which means 2.
+     A removed key left in the file, even empty, costs vision, not the service: the new
+     cerebellum starts with sight off for every room and one `sight off` warning naming the key
+     and what replaced it, and judges audio-only until the key is deleted and it restarts. A
+     missing video key, or a `CEREBELLUM_SIGHT_FRESH_MS` below
+     `1000 / CEREBELLUM_SIGHT_VIDEO_MIN_FPS` (500 ms at the default), is a configuration mistake
+     and still refuses the start.
+   - The start checks its ffmpeg: one without the IVF demuxer, the H.264 decoder, the `showinfo`
+     and `scale` filters (with the BT.601 full-range colour conversion) or the mjpeg encoder fails
+     the check. A failed check turns sight off for every room with one `sight off` warning naming
+     the part; the cerebellum still starts and judges audio-only.
+2. **Step 2, the channel:** set `AMBIENT_SIGHT_FFMPEG` (2c) for the brain's raw frames. Reload every
+   open capture page, so it runs the new script.
+
+Then check each room, on its reloaded capture page and on the cerebellum host:
+
+- Under "Show debug information", the page's frame log has the camera line `▲ camera`
+  `on: <size>, H.264 <codec>, …`, and the state rows show no "vision off" row. If one shows, its
+  reason is in the `vision_off` table (section 8).
+- The channel's start log has `sight frame decoder`. If it has the warning
+  `AMBIENT_SIGHT_FFMPEG failed its start check` instead, the brain gets no raw pictures until that
+  ffmpeg is repaired and the channel restarted (2c).
+- The room's sight event log (`events.jsonl` in the store) has a `first_video` event.
+
+Rollback, in reverse: roll back the channel and the cerebellum together (a single one halts the
+room). Restore the two still-picture keys in the sight env file together with the old cerebellum
+code, as one step with its restart: the old cerebellum refuses to start without them, and the new
+one turns sight off with them. `AMBIENT_SIGHT_FFMPEG` stays as it is: the old channel reads the
+same variable. The iOS app needs no rollback: a new app offers `media=1`, gets no `media` echo from
+the rolled-back channel, runs unframed, declines its camera ask with `unframed_channel`, and keeps
+its audio.
+
+### 9b. Moving rooms into one tenant
+
+Rooms that already have face numbers keep them in libraries of their own, and the same person may
+hold different numbers in each. Merge them once, offline, before the rooms share a tenant. The
+script `services/cerebellum/merge-face-libraries.ts` keeps one room's numbers (`--keep`) and folds
+the other room's library (`--other`) into a new tenant library: each face of the other room binds to
+the kept number whose centroid clears `CEREBELLUM_SIGHT_FACE_MATCH_FLOOR` and leads the runner-up by
+`CEREBELLUM_SIGHT_FACE_MATCH_MARGIN`, else it gets the next new number. `--merge <file>` first merges
+numbers inside the kept library, a JSON object from a source id to a target id
+(`{"f12":"f15","f11":"f15"}`); a missing id or a target that is itself a source is refused. Numbers
+are never reused. `--drop <id,...>` first removes faces and their samples from the kept library,
+for a number that mixes people the model cannot tell apart; a dropped number is never reused, its
+id may not also be in `--merge`, and its notes lines are left for the brain to fix (the notes run
+prints how many tokens they hold). `--merge-other <file>` merges numbers inside the other room's
+library by the same rules, before the binding, so a merged face binds or gets a new number as one
+face; the other room's notes map each merged-away id where its target went. The tenant's name must
+differ from both rooms' names, so the merge always writes
+a new file and never rewrites a room's library.
+
+The libraries are on the cerebellum host and the notes on the channel host, so the script runs
+twice: a library run that writes the mappings as JSON (`--mapping-out`), and a notes run that
+rewrites each room's notes by its own mapping (`--mapping-in`): `--keep-notes` by the manual
+merges, `--other-notes` by the other room's mapping. Each run has its own dry run, prints ids,
+counts and cosines only (never notes content), and writes nothing without `--apply`. Both run with
+tsx from a checkout of this repository with `pnpm install` done at its root; on the cerebellum host
+that is the install root.
+
+Everything happens in one window with both services stopped, and the new code never runs before
+the merge. The commands use `CEREBELLUM_ROOT=/opt/ambient/cerebellum`; put your own install root (or
+your systemd unit) wherever it appears.
+
+1. **Stop both.** When no turn is in progress, stop the channel, then the cerebellum, and confirm
+   each is stopped:
+
+   ```bash
+   duoduo channel ambient stop
+   duoduo channel ambient status                     # must not show it running
+   CEREBELLUM_ROOT=/opt/ambient/cerebellum services/cerebellum/service_ctl.sh stop
+   CEREBELLUM_ROOT=/opt/ambient/cerebellum services/cerebellum/service_ctl.sh status   # stopped
+   ```
+
+   With the channel stopped the brain gets no input, so it writes no notes while they are
+   rewritten; with the cerebellum stopped nothing writes the libraries, and no channel redials it to
+   open a room without its tenant.
+
+2. **Deploy the new code to both hosts, and start neither:** the cerebellum's checkout (section 4)
+   and the channel (section 2).
+
+3. **Library run, on the cerebellum host,** from the install root. Find each room's library at
+   `$CEREBELLUM_DATA_DIR/face-library/<sha256(room)[:16]>.json`
+   (`printf %s <room_id> | sha256sum | cut -c1-16`). Load the env file the service loads
+   (`CEREBELLUM_ENV_FILE`, `cere.env` by default): the script reads the floor and margin through the
+   service's own sight configuration, so every sight key must be set as the service has it. Run it
+   as the user the cerebellum runs as.
+
+   ```bash
+   set -a; . ./cere.env; set +a
+   packages/cerebellum/node_modules/.bin/tsx services/cerebellum/merge-face-libraries.ts \
+     --keep <kept room's library> --other <other room's library> --tenant <tenant> \
+     [--drop <id,...>] [--merge <merges.json>] [--merge-other <merges.json>] \
+     --mapping-out <mapping.json>
+   ```
+
+   The tenant follows the room id rule and differs from both rooms' names. Check and approve the
+   printed mapping, then run the same command with `--apply`. It writes the tenant library beside
+   the kept one and the mapping file, and changes no existing file. Write down the line
+   `tenant <tenant>: <n> faces, next f<N>, file <path>`: the checks below compare against `<path>`
+   and `f<N>`. A second `--apply` is refused once either file exists. If the apply wrote the tenant
+   file but failed to write the mapping file, delete the tenant file and run the apply again.
+
+4. **Notes run, on the channel host,** with the mapping file copied there:
+
+   ```bash
+   packages/cerebellum/node_modules/.bin/tsx services/cerebellum/merge-face-libraries.ts \
+     --mapping-in <mapping.json> --keep-notes <kept room's notes.md> \
+     --other-notes <other room's notes.md>
+   ```
+
+   The dry run prints, per file, how many face numbers it holds and how many it would rewrite, and
+   for the other room the numbers that are `not in <room>`: numbers its notes use that its library
+   does not have. Resolve every one of those (edit the line, or add it to the mapping by hand)
+   before the apply. Then run it with `--apply`: it backs up each notes file
+   (`<file>.bak-<16 hex>`) and rewrites it. A second apply is refused while a backup sits beside a
+   target.
+
+   The notes run may happen on another machine (a laptop, say) only like this:
+   - take the copies after step 1, so the brain can no longer change the originals;
+   - keep one folder per room, since both files are named `notes.md`;
+   - before copying a rewritten file back, check that the host's `notes.md` still has the sha256
+     whose first 16 hex digits are the suffix of its `.bak-` copy (`sha256sum notes.md`); if not,
+     the original changed after the copy, so start the notes run again from a fresh copy;
+   - copy the `.bak-*` file back beside `notes.md` along with it;
+   - delete the local copies afterwards.
+
+5. **Set the descriptors.** Put `tenant: <tenant>` in both rooms' `descriptor.md`, and update the
+   kind config (2a).
+
+6. **Check before the start,** on the cerebellum host: the tenant library is the file the library
+   run printed, and the service user owns it.
+
+   ```bash
+   ls -l "$CEREBELLUM_DATA_DIR/face-library/$(printf %s <tenant> | sha256sum | cut -c1-16).json"
+   ```
+
+   The path must equal the printed `<path>`, and the owner must be the user the cerebellum runs as.
+
+7. **Start the cerebellum, then the channel:**
+
+   ```bash
+   CEREBELLUM_ROOT=/opt/ambient/cerebellum services/cerebellum/service_ctl.sh start
+   duoduo channel ambient start
+   ```
+
+8. **Check after the start,** reading only this boot's log, from its `cerebellum listening` line
+   on. Both rooms must have connected and had a judged picture first: the library is opened on the
+   first picture.
+
+   ```bash
+   LOG=/opt/ambient/cerebellum/cere.log
+   from=$(grep -n 'cerebellum listening' "$LOG" | tail -1 | cut -d: -f1)
+   tail -n +"$from" "$LOG" | grep -E 'room sight ready|face library (unreadable|malformed)|face number issued'
+   ```
+
+   - `room sight ready` appears once for each room and shows `"tenant":"<tenant>"`. A missing line,
+     or a room that shows its own name, is a failure: stop both and start again in step 7's order.
+   - No `face library unreadable` or `face library malformed` line appears.
+   - The first `face number issued` line, if any, has an `id` of at least the printed `f<N>`.
+
+9. **Move the identity lines.** In each room, send the brain one typed message (the room page or
+   the app):
+
+   ```text
+   Housekeeping: face numbers are now shared by every room of this tenant. Move each line in this
+   room's notes that says who a face number is into the tenant notes, merging it with any line
+   there about the same number, and delete it from the room notes. Leave voice-number lines where
+   they are. No need to answer aloud.
+   ```
+
+The brain's session history and its own memory still hold the other room's old face numbers. A
+fresh session for that room starts without them; whoever runs the migration decides whether to
+start one.
+
+Rollback:
+
+1. Stop the channel, then the cerebellum, and confirm both with `status` as in step 1.
+2. Remove `tenant` from the descriptors.
+3. Restore each rewritten notes file from its `.bak-` copy. This drops every edit the brain made to
+   those notes since the merge.
+4. Start the cerebellum, then the channel.
+
+The rooms' own library files were never changed, so each room has its old numbers back. The tenant
+library and `people.md` stay where they are, unused. The kind config keeps the new doctrine, which
+is harmless: a room without a tenant has its own name as tenant, so its tenant notes are its own
+file.
 
 ## Future work
 

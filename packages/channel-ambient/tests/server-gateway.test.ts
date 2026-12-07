@@ -125,6 +125,7 @@ function makeGateway(rooms: string[], files: Record<string, string> = {}) {
     roomId: string;
     hasFrontmatter: boolean;
     storeDir: string;
+    explainCamera: boolean;
     tenant?: string;
     tenantNotesPath: string;
   }[] = [];
@@ -142,11 +143,12 @@ function makeGateway(rooms: string[], files: Record<string, string> = {}) {
     client: fc.client,
     seams: {
       config: { env: {} as NodeJS.ProcessEnv },
-      makeBridge: ({ roomId, kindFrontmatter, store, tenant, tenantNotesPath }) => {
+      makeBridge: ({ roomId, kindFrontmatter, store, explainCamera, tenant, tenantNotesPath }) => {
         seen.push({
           roomId,
           hasFrontmatter: kindFrontmatter !== undefined,
           storeDir: store.dir,
+          explainCamera,
           ...(tenant !== undefined ? { tenant } : {}),
           tenantNotesPath
         });
@@ -215,6 +217,21 @@ function makeGateway(rooms: string[], files: Record<string, string> = {}) {
   });
   return { gateway, logs, startCalls, closeCalls, seen, roomEvents, ...fc };
 }
+
+/** The config load decides per room whether the camera block explains itself; each bridge gets it. */
+describe("the camera explanation per room", () => {
+  it("hands each room's bridge its own answer", () => {
+    const { seen } = makeGateway(["office", "study"], {
+      [path.join("kernel", "config", "ambient.md")]: "---\nbridge: {}\n---\nold doctrine",
+      [path.join("var", "channels", "ambient-office", "descriptor.md")]:
+        "---\ndisplay_name: O\n---\n`<ambient-camera>`: the camera"
+    });
+    expect(seen.map(({ roomId, explainCamera }) => [roomId, explainCamera])).toEqual([
+      ["office", false],
+      ["study", true]
+    ]);
+  });
+});
 
 describe("a room without a cerebellum", () => {
   it("is marked text only, and the others are not", () => {
@@ -505,6 +522,7 @@ describe("bridge construction arguments", () => {
         roomId: "office",
         hasFrontmatter: false,
         storeDir: seen[0]?.storeDir,
+        explainCamera: true,
         tenantNotesPath: seen[0]?.tenantNotesPath
       }
     ]);

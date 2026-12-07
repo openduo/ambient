@@ -436,6 +436,25 @@ describe("heartbeat and backoff", () => {
     vi.useRealTimers();
   });
 
+  it("says the link stalled as soon as a pong is missed, before the close completes", () => {
+    vi.useFakeTimers();
+    let stalls = 0;
+    const disconnects: number[] = [];
+    const h = makeClient(
+      { onStall: () => void (stalls += 1), onDisconnect: () => void disconnects.push(stalls) },
+      { deferClose: true }
+    );
+    h.client.start();
+    h.sockets[0]!.fire("open");
+    vi.advanceTimersByTime(HEARTBEAT_MS);
+    expect(stalls).toBe(0);
+    vi.advanceTimersByTime(HEARTBEAT_MS);
+    expect(stalls).toBe(1);
+    expect(disconnects).toEqual([]);
+    h.client.stop();
+    vi.useRealTimers();
+  });
+
   /** connected() tracks whether the socket exists, not whether the current ping has received its pong yet. */
   it("still counts as connected between a ping and its pong", () => {
     vi.useFakeTimers();

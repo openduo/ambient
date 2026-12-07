@@ -28,8 +28,8 @@ export type AmbientRoomConfig = {
    */
   cerebellum?: "alt" | "none";
   /**
-   * The descriptor's `tenant`: rooms of one tenant share the tenant notes. Absent: the room is its
-   * own tenant.
+   * The descriptor's `tenant`: rooms of one tenant share face numbers and the tenant notes.
+   * Absent: the room is its own tenant.
    */
   tenant?: string;
   /**
@@ -37,6 +37,11 @@ export type AmbientRoomConfig = {
    * doctrine predates the playback report, so the block explains itself.
    */
   explainPlayback: boolean;
+  /**
+   * Neither the kind config's body nor the descriptor's body mentions `<ambient-camera>`: the
+   * doctrine predates the camera block, so the block explains itself.
+   */
+  explainCamera: boolean;
   config: AmbientEffectiveConfig;
 };
 
@@ -234,7 +239,7 @@ export function loadAmbientRuntimeConfig(input: {
       throw new Error(
         `ambient: ${channelId}: descriptor tenant ${JSON.stringify(rawTenant)} is not a plain ` +
           `name ([A-Za-z0-9_-], like a room id). Fix or remove it: without it the room is its own ` +
-          `tenant and keeps its own tenant notes.`
+          `tenant and keeps its own face numbers.`
       );
     }
 
@@ -263,6 +268,7 @@ export function loadAmbientRuntimeConfig(input: {
       explainPlayback: ![kindBody, descriptorBody].some((body) =>
         body.includes("<ambient-playback>")
       ),
+      explainCamera: ![kindBody, descriptorBody].some((body) => body.includes("<ambient-camera>")),
       config
     });
   }

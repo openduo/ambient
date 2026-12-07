@@ -57,6 +57,8 @@ export type GatewaySeams = {
     tenantNotesPath: string;
     /** The room's doctrine predates the playback report, so the block explains itself. */
     explainPlayback: boolean;
+    /** The room's doctrine predates the camera block, so the block explains itself. */
+    explainCamera: boolean;
     store: AmbientStore;
     /** Preserve the original kind layer so bridge tuning uses the same disk read. */
     kindFrontmatter?: Record<string, unknown>;
@@ -93,6 +95,7 @@ export function createAmbientGateway(input: {
       ...(rc.tenant !== undefined ? { tenant: rc.tenant } : {}),
       tenantNotesPath: tenantNotesPath(config.runtimeDir, rc.tenant ?? rc.roomId),
       explainPlayback: rc.explainPlayback,
+      explainCamera: rc.explainCamera,
       store,
       kindFrontmatter: config.kindFrontmatter,
       onTranscript: (row) =>

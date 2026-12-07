@@ -1,6 +1,8 @@
 // Copyright 2026 openduo
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 
+import type { AmbientIngressPicture } from "@openduo/ambient-protocol";
+
 import type {
   InjectedKnowledge,
   PerceivedAction,
@@ -11,12 +13,14 @@ import type {
 } from "../ports";
 import type { MappedInterval } from "../understand/session/adapter";
 import type { JudgeFn } from "../understand/session/client";
+import type { RequestPicture } from "../sight/wording";
 import { EPOCH_SILENCE_MS, silenceBroke } from "../understand/session/silence";
 import { createJudgeLoop, type JudgeLoop, type MindLine } from "../understand/session/loop";
 import { buildReminder } from "../understand/session/reminder";
 import { buildSessionSystemPrompt } from "../understand/session/prompt";
 import { createTimeline, type Timeline, type VoiceEntry } from "../understand/timeline";
 import type { SpokenKind } from "../ports";
+import type { SightJudge } from "../sight/room";
 import type { MemoryRecord } from "../wake/memory-record";
 import {
   matchWakeWord,
@@ -32,6 +36,11 @@ export type SessionJudgeDeps = {
   timeoutMs: number;
   /** The brain-state line beside the notes; prompt text, same rule. Absent: no line. */
   mindLine?: MindLine;
+  /**
+   * Sight, for a room that has it: a picture in each request that has a fresh one, and the fast
+   * acknowledgement. Absent: this judge is exactly the judge without sight.
+   */
+  sight?: SightJudge;
   onLog?: (message: string, detail?: Record<string, unknown>) => void;
 };
 
@@ -82,6 +91,23 @@ export function createSessionJudge(deps: SessionJudgeDeps): PipelineJudge {
    * Judge-scoped like `playing`: the mouth that plays them does not stop for an epoch boundary.
    */
   const earlyFillers = new Map<string, string>();
+  /**
+   * Sight only. Utterances whose fast acknowledgement is this connection's filler, until their
+   * interval settles; each also has its words in `earlyFillers`, so the interval's own filler is not
+   * said a second time. Cleared with `earlyFillers` when the connection is replaced.
+   */
+  const fastAcks = new Set<string>();
+  /** Sight only. Every utterance a fast acknowledgement was said for, until its outcome is logged. */
+  const ackedUtts = new Set<string>();
+  /** Sight only. Submitted utterances not settled yet: a fast acknowledgement never follows a decision. */
+  const unsettled = new Set<string>();
+  /** Sight only. The request id of each interval in flight, by its last utterance. */
+  const turnIds = new Map<string, string>();
+  /**
+   * Sight with faces only. The brain's copy of each in-flight interval's picture, by its last
+   * utterance; an ingress deciding the interval carries it.
+   */
+  const brainPictures = new Map<string, AmbientIngressPicture>();
 
   /**
    * When something last happened **in the room** — the reference the silence cut measures against.
@@ -175,10 +201,19 @@ export function createSessionJudge(deps: SessionJudgeDeps): PipelineJudge {
    * Start the filler of an ingress decision that is still streaming, when the mouth is idle. A busy
    * mouth leaves it to the complete decision, where the withholding rule applies as before.
    */
-  function earlyFiller(row: VoiceEntry, say: string, afterMs: number): void {
+  function earlyFiller(
+    row: VoiceEntry,
+    say: string,
+    afterMs: number,
+    interval: readonly VoiceEntry[]
+  ): void {
     const sink = events;
     if (!sink?.onReaction) return;
     const detail = { utt: row.uttId, afterMs: Math.round(afterMs) };
+    if (fastAcks.size && interval.some((r) => fastAcks.has(r.uttId))) {
+      deps.onLog?.("early filler declined, fast ack already said", detail);
+      return;
+    }
     if (signals?.mouthBusy() ?? false) {
       deps.onLog?.("early filler declined, mouth busy", detail);
       return;
@@ -202,7 +237,8 @@ export function createSessionJudge(deps: SessionJudgeDeps): PipelineJudge {
     row: VoiceEntry,
     action: PerceivedActionSketch,
     raw: boolean,
-    early?: string
+    early?: string,
+    picture?: AmbientIngressPicture
   ): void {
     const withheld = early === undefined && withheldSpeech(action);
     if (withheld) deps.onLog?.("reaction withheld, mouth busy", { utt: row.uttId });
@@ -226,6 +262,7 @@ export function createSessionJudge(deps: SessionJudgeDeps): PipelineJudge {
     sink.onAction({
       ...shipped,
       ...(note !== undefined ? { note } : {}),
+      ...(picture && shipped.kind === "ingress" ? { picture } : {}),
       uttId: row.uttId
     } as PerceivedAction);
   }
@@ -267,8 +304,19 @@ export function createSessionJudge(deps: SessionJudgeDeps): PipelineJudge {
   }
 
   function applyInterval(rows: readonly VoiceEntry[], result: MappedInterval): void {
-    const early = rows.length ? earlyFillers.get(rows[rows.length - 1]!.uttId) : undefined;
+    /**
+     * The effect rides the interval's last utterance, except that a fast acknowledgement's
+     * utterance carries it: the channel keeps a playing filler only for the decision of the
+     * utterance it was said for, and would cut the acknowledgement off as a barge-in otherwise.
+     */
+    const acked = fastAcks.size ? rows.find((row) => fastAcks.has(row.uttId)) : undefined;
+    const carrierIndex = acked ? rows.indexOf(acked) : rows.length - 1;
+    const early = rows.length ? earlyFillers.get(rows[carrierIndex]!.uttId) : undefined;
     for (const row of rows) earlyFillers.delete(row.uttId);
+    // The request was made for the interval's last utterance, whichever one carries the effect.
+    const picture = rows.length ? brainPictures.get(rows[rows.length - 1]!.uttId) : undefined;
+    for (const row of rows) brainPictures.delete(row.uttId);
+    if (deps.sight) settleSight(rows, result, rows[carrierIndex]);
     const sink = events;
     if (!sink) return;
     const first = rows[0];
@@ -297,14 +345,110 @@ export function createSessionJudge(deps: SessionJudgeDeps): PipelineJudge {
       sink.onImlog(entries);
     }
 
-    const last = rows.length - 1;
     rows.forEach((row, index) => {
       const effect =
-        index === last
+        index === carrierIndex
           ? (result.effect ?? { kind: "ignore" as const })
           : { kind: "ignore" as const };
-      emitEffect(sink, row, effect, result.degraded === true, index === last ? early : undefined);
+      emitEffect(
+        sink,
+        row,
+        effect,
+        result.degraded === true,
+        index === carrierIndex ? early : undefined,
+        index === carrierIndex ? picture : undefined
+      );
     });
+  }
+
+  /**
+   * Sight's record of one settled interval: its decision against its request, and the outcome of a
+   * fast acknowledgement inside it. An acknowledgement whose interval did not end in `ingress` was
+   * said to someone who was not addressing the device; the outcome line is how those are counted.
+   */
+  function settleSight(
+    rows: readonly VoiceEntry[],
+    result: MappedInterval,
+    carrier: VoiceEntry | undefined
+  ): void {
+    const sight = deps.sight!;
+    const last = rows[rows.length - 1];
+    const acked = ackedUtts.size ? rows.find((row) => ackedUtts.has(row.uttId)) : undefined;
+    const kind = result.effect?.kind ?? "ignore";
+    if (last) {
+      // The request was made for the interval's last utterance, whichever one carries the effect.
+      const turnId = turnIds.get(last.uttId);
+      turnIds.delete(last.uttId);
+      sight.note({
+        type: "decision",
+        turnId: turnId ?? null,
+        carrier: carrier?.uttId ?? null,
+        uttIds: rows.map((row) => row.uttId),
+        kind,
+        degraded: result.degraded === true,
+        fastAck: acked?.uttId ?? null
+      });
+    }
+    if (acked) {
+      /**
+       * `mouthBusy` with a reply (`ack`) means the acknowledgement may still be sounding when the
+       * reply arrives, and the channel skips a filler-kind speech while the mouth sounds: the line
+       * counts how often that happens.
+       */
+      const detail = {
+        utt: acked.uttId,
+        carrier: carrier?.uttId ?? null,
+        kind,
+        mouthBusy: signals?.mouthBusy() ?? false
+      };
+      deps.onLog?.("sight fast ack outcome", detail);
+      sight.note({ type: "fast_ack_outcome", ...detail });
+    }
+    for (const row of rows) {
+      fastAcks.delete(row.uttId);
+      ackedUtts.delete(row.uttId);
+      unsettled.delete(row.uttId);
+    }
+  }
+
+  /**
+   * The fast acknowledgement: when a just-heard row holds the wake name and the person at the
+   * utterance's end faces the device, say the fixed phrase at once, through the filler path. It
+   * then counts as the interval's filler: the judge's own filler is not said, and the ingress
+   * reminder names the phrase as already said.
+   *
+   * It never speaks over the mouth, never after its utterance is settled, never beside a filler
+   * already started, and never when the facing check fails or is late.
+   */
+  async function fastAck(rows: readonly { uttId: string; row: TranscriptRow }[]): Promise<void> {
+    const sight = deps.sight!;
+    const named = rows.find(({ row }) => matchWakeWord(stripTranscriptLabels(row.text)) !== null);
+    if (!named) return;
+    const sink = events;
+    const uttId = named.uttId;
+    const started = performance.now();
+    const skip = (reason: string, extra: Record<string, unknown> = {}): void => {
+      deps.onLog?.("sight fast ack skipped", { utt: uttId, reason, ...extra });
+      sight.note({ type: "fast_ack", uttId, outcome: "skipped", reason, ...extra });
+    };
+    if (!sink?.onReaction) return;
+    const facing = await sight.facing(uttId);
+    if (facing.kind === "no_picture") return skip(facing.reason);
+    if (facing.kind === "failed")
+      return skip("facing check failed", { d1Ms: facing.ms, error: facing.error });
+    const seen = { p: facing.p, frame: facing.frame, d1Ms: facing.ms };
+    if (facing.p < sight.facingThreshold) return skip("not facing", seen);
+    if (events !== sink) return skip("connection changed", seen);
+    if (!unsettled.has(uttId)) return skip("already settled", seen);
+    if (earlyFillers.size) return skip("filler already started", seen);
+    if (signals?.mouthBusy() ?? false) return skip("mouth busy", seen);
+    if (!sink.onReaction({ uttId, text: sight.ackPhrase })) return skip("synthesis busy", seen);
+    earlyFillers.set(uttId, sight.ackPhrase);
+    fastAcks.add(uttId);
+    ackedUtts.add(uttId);
+    const afterMs = Math.round(performance.now() - started);
+    deps.onLog?.("sight fast ack", { utt: uttId, ...seen, afterMs });
+    sight.note({ type: "fast_ack", uttId, outcome: "said", ...seen, afterMs });
   }
 
   function openEpoch(): Epoch {
@@ -325,12 +469,42 @@ export function createSessionJudge(deps: SessionJudgeDeps): PipelineJudge {
       isNamed,
       apply: (rows, result) => applyInterval(rows, result),
       earlyFiller,
+      ...(deps.sight ? { visual } : {}),
       mind: () => signals?.mind() ?? null,
       ...(deps.mindLine ? { mindLine: deps.mindLine } : {}),
       now: deps.now,
       onLog: (message, detail) => deps.onLog?.(message, detail)
     });
     return e;
+  }
+
+  /**
+   * Sight's part of one request: its id, which also names its dump, its picture, and the record of
+   * a refusal that sent the turn again without the picture.
+   */
+  function visual(carrier: VoiceEntry): {
+    dumpStamp: string;
+    picture?: Promise<RequestPicture | undefined>;
+    onBlindRetry: (status: number) => void;
+  } {
+    const sight = deps.sight!;
+    const request = sight.request(carrier.uttId);
+    turnIds.set(carrier.uttId, request.turnId);
+    void request.brain?.then(
+      (picture) => {
+        // Kept only while the interval is in flight: a settled one never reads it.
+        if (picture && turnIds.get(carrier.uttId) === request.turnId) {
+          brainPictures.set(carrier.uttId, picture);
+        }
+      },
+      () => {}
+    );
+    return {
+      dumpStamp: request.turnId,
+      ...(request.picture ? { picture: request.picture } : {}),
+      onBlindRetry: (status) =>
+        sight.note({ type: "judge_blind_retry", turnId: request.turnId, status })
+    };
   }
 
   /**
@@ -396,6 +570,7 @@ export function createSessionJudge(deps: SessionJudgeDeps): PipelineJudge {
        * ships its own filler on the new connection, as before early fillers existed.
        */
       earlyFillers.clear();
+      fastAcks.clear();
       /** Reopening rebinds the sink; the room-scoped epoch persists across connections. */
       if (!epoch) epoch = openEpoch();
     },
@@ -425,6 +600,12 @@ export function createSessionJudge(deps: SessionJudgeDeps): PipelineJudge {
           speaker: row.speaker ?? null,
           text: row.text
         });
+      }
+      if (deps.sight) {
+        for (const { uttId } of rows) unsettled.add(uttId);
+        void fastAck(rows).catch((error: unknown) =>
+          deps.onLog?.("sight fast ack failed", { error: String(error) })
+        );
       }
       void drain(e);
     },

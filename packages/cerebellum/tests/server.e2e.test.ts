@@ -76,6 +76,7 @@ const ports = new Map<string, { perception: StubPerception; synthesis: StubSynth
 /** Every port pair in creation order, so a test can tell an older connection's pair from a newer one's. */
 const created: Array<{
   room: string;
+  tenant?: string;
   perception: StubPerception;
   /** For each earlier pair of the same room: was it already closed when this pair was built? */
   earlierClosedAtCreation: boolean[];
@@ -98,7 +99,7 @@ async function boot(
     token: TOKEN,
     heartbeatMs: HEARTBEAT_MS,
     onLog,
-    createPorts: (room) => {
+    createPorts: (room, tenant) => {
       const pair = {
         perception: new StubPerception(),
         synthesis: new StubSynthesis(),
@@ -110,6 +111,7 @@ async function boot(
       ports.set(room, pair);
       created.push({
         room,
+        ...(tenant !== undefined ? { tenant } : {}),
         perception: pair.perception,
         earlierClosedAtCreation: created
           .filter((c) => c.room === room)
@@ -414,6 +416,21 @@ describe("the room's source of truth is open.room", () => {
 
     expect([...ports.keys()].sort()).toEqual(["kitchen", "office"]);
     expect(ports.get("office")).not.toBe(ports.get("kitchen"));
+    a.close();
+    b.close();
+  });
+
+  /** Rooms of one tenant share face numbers; an open without the field is its own tenant. */
+  it("hands the open's tenant to the room's ports, and none for an open without it", async () => {
+    const port = await boot();
+    const a = connect(port);
+    const b = connect(port);
+    await Promise.all([opened(a), opened(b)]);
+    a.send(JSON.stringify({ ...OPEN, tenant: "home" }));
+    b.send(JSON.stringify({ ...OPEN, room: "kitchen" }));
+    await vi.waitFor(() => expect(created).toHaveLength(2));
+    expect(created.find((c) => c.room === "office")?.tenant).toBe("home");
+    expect(created.find((c) => c.room === "kitchen")).not.toHaveProperty("tenant");
     a.close();
     b.close();
   });

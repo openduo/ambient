@@ -3,10 +3,13 @@
 
 /** Frame-to-event translation; state decisions remain in `step()`. */
 
-import type {
-  AmbientImlogEntry,
-  CereDownlinkFrame,
-  EdgeUplinkFrame
+import {
+  isAmbientIngressPicture,
+  type AmbientImlogEntry,
+  type AmbientIngressPicture,
+  type CereDownlinkFrame,
+  type CereIngressPictureFrame,
+  type EdgeUplinkFrame
 } from "@openduo/ambient-protocol";
 
 import type { BridgeEvent } from "./state";
@@ -19,9 +22,13 @@ export type RuntimeEdgeFrame = Exclude<EdgeUplinkFrame, { type: "camera_declined
 
 /**
  * The cerebellum frames the runtime sees. The camera request and the key-frame request are relayed
- * to the capture master by the bridge (`assemble.ts`) and never reach the runtime.
+ * to the capture master by the bridge (`assemble.ts`), and an ingress's picture is joined to its
+ * brain hand-off there; none of them reaches the runtime.
  */
-export type RuntimeCereFrame = Exclude<CereDownlinkFrame, { ev: "camera" } | { ev: "key_frame" }>;
+export type RuntimeCereFrame = Exclude<
+  CereDownlinkFrame,
+  { ev: "camera" } | { ev: "key_frame" } | { ev: "ingress_picture" }
+>;
 
 /** Join synthesis duration from the cerebellum with playback watermarks from the edge. */
 export type PlayClockLedger = {
@@ -221,6 +228,16 @@ export function translateCerebellumFrame(
       // A voice-message request/response consumed by the transport (`cere-client.ts`); no room event.
       return {};
   }
+}
+
+/**
+ * The picture an `ingress_picture` frame carries, or null when it is not one: the frame's guard
+ * leaves the picture to this check, so a damaged picture is dropped alone and its ingress goes to
+ * the brain without it.
+ */
+export function ingressPictureOf(frame: CereIngressPictureFrame): AmbientIngressPicture | null {
+  const picture: unknown = frame.picture;
+  return isAmbientIngressPicture(picture) ? picture : null;
 }
 
 /**

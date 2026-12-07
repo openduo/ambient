@@ -36,6 +36,7 @@ import {
 import { CerebellumSession, type BinaryDropRule, type SessionSink } from "./session";
 import type { Perception, Synthesis } from "./ports";
 import type { VoiceNoteTranscriber } from "./voice-note";
+import type { SightConnection } from "./sight/room";
 
 export type CerebellumServerOptions = {
   port: number;
@@ -50,11 +51,19 @@ export type CerebellumServerOptions = {
   tls?: { cert: string; key: string };
   /** Required deployment knob for detecting half-open connections. */
   heartbeatMs: number;
-  /** Create fresh mutable detector state for each connection. */
-  createPorts: (room: string) => {
+  /**
+   * Create fresh mutable detector state for each connection. `tenant` is the `open` frame's: rooms
+   * of one tenant share face numbers; absent, the room is its own tenant.
+   */
+  createPorts: (
+    room: string,
+    tenant?: string
+  ) => {
     perception: Perception;
     synthesis: Synthesis;
     transcribeVoiceNote: VoiceNoteTranscriber;
+    /** This connection's sight, for a room that has it. */
+    sight?: SightConnection;
   };
   createSpeechIdFactory: (room: string) => () => string;
   /**
@@ -96,7 +105,7 @@ type BinaryDrop = { rule: BinaryDropRule; kind?: number };
  */
 function dispatchBinary(session: CerebellumSession, bytes: Uint8Array): BinaryDrop | null {
   if (bytes[0] === MEDIA_KIND_VIDEO) {
-    const rule = session.handleVideoPart();
+    const rule = session.handleVideoPart(bytes);
     return rule === null ? null : { rule, kind: MEDIA_KIND_VIDEO };
   }
   const frame = decodeCereMediaFrame(bytes);
@@ -247,14 +256,19 @@ export async function startCerebellumServer(
         /** Log port construction here because this is the cerebellum's reconnect seam. */
         options.onLog?.("connection opened", {
           room,
+          ...(parsed.tenant !== undefined ? { tenant: parsed.tenant } : {}),
           edge: parsed.edge,
           contextRows: parsed.context?.length ?? 0
         });
-        const { perception, synthesis, transcribeVoiceNote } = options.createPorts(room);
+        const { perception, synthesis, transcribeVoiceNote, sight } = options.createPorts(
+          room,
+          parsed.tenant
+        );
         session = new CerebellumSession({
           perception,
           synthesis,
           transcribeVoiceNote,
+          ...(sight ? { sight } : {}),
           sink,
           nextSpeechId: options.createSpeechIdFactory(room),
           // The echo gate's reverberation window uses this (`MouthState.spokenText`).

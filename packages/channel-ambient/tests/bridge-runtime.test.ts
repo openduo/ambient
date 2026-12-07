@@ -394,7 +394,7 @@ describe("where notes.md lives: told to the brain once per daemon connection", (
       true
     );
     expect(block).toContain(
-      "Who people are, shared by every room of this tenant, is the file at path"
+      "Who a face number is, shared by every room of this tenant, is the file at path"
     );
     expect(block).toContain("Voice numbers do not go there");
     expect(block).toContain("may not exist yet");
@@ -3680,6 +3680,33 @@ describe("playback reports: order, text and hand-off", () => {
     expect(h.rt.state().working).toBe(true);
     cancelled();
     await delivered(h, "playback-1");
+    expect(h.rt.state().working).toBe(true);
+  });
+
+  it("a turn that ends while a call is still held by the port does not close that input", async () => {
+    const held: Array<() => void> = [];
+    const h = makeRuntime({
+      brain: {
+        reportsSent: true,
+        cancel: async () => {},
+        ingress: async (input, onSent) => {
+          // u1 leaves at once; u2 waits (its picture is still arriving).
+          if (input.uttId === "u2") await new Promise<void>((resolve) => held.push(resolve));
+          onSent?.();
+          h.ingressCalls.push({ uttId: input.uttId, text: input.text });
+          return `evt-${input.uttId}`;
+        }
+      }
+    });
+    h.rt.dispatch({ t: "inject", uttId: "u1", text: "q1" });
+    await delivered(h, "u1");
+    h.rt.dispatch({ t: "inject", uttId: "u2", text: "q2" });
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    h.rt.onBrainStreamEnd("evt-u1", "completed");
+    // u2 has not reached the daemon: u1's turn did not answer it.
+    expect(h.rt.state().working).toBe(true);
+    held[0]!();
+    await delivered(h, "u2");
     expect(h.rt.state().working).toBe(true);
   });
 });

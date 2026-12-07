@@ -30,6 +30,17 @@ import {
 } from "./camera.js";
 export { oggCrc, oggOpusFile } from "./ogg-opus.js";
 export {
+  IVF_FILE_HEADER_BYTES,
+  IVF_FRAME_HEADER_BYTES,
+  IVF_MAX_SIDE,
+  ivfFile,
+  ivfFileHeader,
+  ivfFrameHeader,
+  readIvf,
+  type IvfFrame,
+  type IvfSize
+} from "./ivf.js";
+export {
   PAIRED_TAGS,
   createSpeechMarkupFilter,
   stripSpeechMarkup,
@@ -791,6 +802,11 @@ export const CERE_CLOSE = {
 export type CereOpenFrame = {
   ev: "open";
   room: string;
+  /**
+   * The tenant the room belongs to (the descriptor's `tenant`). Rooms of one tenant share face
+   * numbers. Absent: the room is its own tenant, as for channels predating the field.
+   */
+  tenant?: string;
   edge: AmbientEdgeKind;
   /** `CERE_PROTOCOL_MAJOR` of the sender. Absent means 1: channels predating the field. */
   protocol?: number;
@@ -944,6 +960,33 @@ export type CereActionIngressFrame = CereActionBase & {
   /** Brain-facing reason and assembled reminder. */
   why: string;
   note?: string;
+  /**
+   * True when the turn was judged with a camera picture the cerebellum labelled: an
+   * `ingress_picture` frame for this `utt_id` follows, after the filler's start, so the filler is
+   * not queued behind the picture. A receiver that reads it hands the brain this ingress with the
+   * picture once it arrives; the next `action` frame or the link's close says it will not. Any
+   * other value is absent. Additive: a channel that does not read it ignores it.
+   */
+  picture_follows?: true;
+};
+
+/**
+ * The camera picture of an ingress's turn, as the brain receives it: a small JPEG with the faces the
+ * cerebellum found boxed and labelled. `at` is the capture time on the edge's clock, ms since the
+ * epoch: the same value as the captured frame's `at`, so the channel can find that frame.
+ */
+export type AmbientIngressPicture = { at: number; mime: "image/jpeg"; data: string };
+
+/**
+ * The camera picture of the ingress `utt_id`, sent right after that ingress (`picture_follows`).
+ * `isCereDownlinkFrame` checks `utt_id` alone; the receiver checks `picture` with
+ * `isAmbientIngressPicture`, so a damaged picture is dropped by itself and its ingress goes on
+ * without it. Additive: a channel that does not know the frame ignores it.
+ */
+export type CereIngressPictureFrame = {
+  ev: "ingress_picture";
+  utt_id: string;
+  picture: AmbientIngressPicture;
 };
 
 /**
@@ -1156,6 +1199,7 @@ export type CereDownlinkFrame =
   | CereImlogFrame
   | CereVoiceTranscribedFrame
   | CereCameraFrame
+  | CereIngressPictureFrame
   | CereKeyFrameFrame;
 
 // Validate boundary shape here; state-machine invariants remain in the state machine.
@@ -1276,11 +1320,26 @@ export function isCereDownlinkFrame(value: unknown): value is CereDownlinkFrame 
       return false;
     case "camera":
       return isCereCameraFrame(value);
+    case "ingress_picture":
+      // The action guard's test: every ingress that can announce a picture can receive it.
+      return typeof value.utt_id === "string";
     case "key_frame":
       return true;
     default:
       return false;
   }
+}
+
+/** An ingress's camera picture: a JPEG with its capture time, in standard base64. */
+export function isAmbientIngressPicture(value: unknown): value is AmbientIngressPicture {
+  return (
+    isRecord(value) &&
+    isFiniteNumber(value.at) &&
+    value.mime === "image/jpeg" &&
+    typeof value.data === "string" &&
+    value.data.length > 0 &&
+    BASE64.test(value.data)
+  );
 }
 
 /** Standard base64 with padding, as `Buffer.toString("base64")` writes it. */
@@ -1351,6 +1410,7 @@ export function isCereUplinkFrame(value: unknown): value is CereUplinkFrame {
     case "open":
       return (
         typeof value.room === "string" &&
+        (value.tenant === undefined || (typeof value.tenant === "string" && value.tenant !== "")) &&
         (value.edge === "web" || value.edge === "client" || value.edge === "device") &&
         (value.protocol === undefined ||
           (Number.isSafeInteger(value.protocol) && (value.protocol as number) >= 1)) &&

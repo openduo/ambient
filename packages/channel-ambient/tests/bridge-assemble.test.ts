@@ -133,6 +133,8 @@ function build(
     fetch?: typeof fetch;
     /** The room's descriptor says `cerebellum: none`: no link is given. */
     noCerebellum?: true;
+    /** The descriptor's `tenant`. */
+    tenant?: string;
   } = {}
 ): Harness {
   const dir = mkdtempSync(path.join(tmpdir(), "ambient-bridge-"));
@@ -149,7 +151,12 @@ function build(
   const pending: Array<{ ms: number; fn: () => void; cancelled: boolean }> = [];
 
   const bridge = createAmbientBridge({
-    room: { roomId: "office", sessionKey: "ambient:office:0123456789ab", cwdAbs: dir },
+    room: {
+      roomId: "office",
+      sessionKey: "ambient:office:0123456789ab",
+      cwdAbs: dir,
+      ...(overrides.tenant !== undefined ? { tenant: overrides.tenant } : {})
+    },
     store: roomStore,
     inboxDir: path.join(dir, "inbox"),
     ingress: async (params) => {
@@ -188,6 +195,7 @@ function build(
           }
         }),
     tuning: TUNING,
+    explainCamera: false,
     ...(overrides.transcription ? { transcription: overrides.transcription } : {}),
     ...(overrides.fetch ? { fetch: overrides.fetch } : {}),
     now: overrides.now,
@@ -272,7 +280,7 @@ describe("knowledge frame notes presence", () => {
     const files = mkdtempSync(path.join(tmpdir(), "ambient-knowledge-"));
     dirs.push(files);
     const tenant = path.join(files, "people.md");
-    writeFileSync(tenant, "张三是房东。");
+    writeFileSync(tenant, "f2 是张三。");
     writeFileSync(path.join(files, "notes.md"), "V3 是我");
     const h = build({ roomKnowledge: () => ({ notes: loadKnowledgeNotes(files, tenant) }) });
     boot(h);
@@ -280,7 +288,7 @@ describe("knowledge frame notes presence", () => {
     const knowledge = (h.cere.frames() as Array<Record<string, unknown>>).find(
       (frame) => frame.ev === "knowledge"
     );
-    expect(knowledge).toHaveProperty("notes", "张三是房东。\n\n### This room only\n\nV3 是我");
+    expect(knowledge).toHaveProperty("notes", "f2 是张三。\n\n### This room only\n\nV3 是我");
   });
 
   it("keeps an empty notes field distinct from a read failure", () => {
@@ -1145,6 +1153,22 @@ describe("hello handshake: the server assigns the conn, the edge only echoes it"
     port.binary(new Uint8Array([1]));
     expect(h.cere.binaries()).toHaveLength(1);
   });
+
+  /** Rooms of one tenant share face numbers; a room without one is its own and sends none. */
+  it("sends the descriptor's tenant on open, and no tenant field without one", () => {
+    for (const tenant of ["home", undefined]) {
+      const h = build(tenant === undefined ? {} : { tenant });
+      h.bridge.start();
+      h.cere.emit("open");
+      const port = h.bridge.attachEdge(fakeEdge("c1").socket);
+      port.text(
+        JSON.stringify({ type: "hello", room: "office", conn: "c1", edge: "web", aec: true })
+      );
+      const open = h.cere.frames().find((f: { ev?: string }) => f.ev === "open");
+      if (tenant === undefined) expect(open).not.toHaveProperty("tenant");
+      else expect(open).toMatchObject({ ev: "open", room: "office", tenant: "home" });
+    }
+  });
 });
 
 /** Microtask drain — persistence is `await fsp.appendFile`, so a synchronous assertion would
@@ -1873,7 +1897,8 @@ describe("typed messages", () => {
       roomKnowledge: () => ({}),
       tenantNotesPath: path.join(h.dir, "people.md"),
       cerebellum: { url: "wss://cere.test/", token: "t", connect: () => fakeCere().socket },
-      tuning: TUNING
+      tuning: TUNING,
+      explainCamera: false
     });
     bridges.push(restarted);
     expect(restarted.knownMessage(receipt.message_id)).toEqual(receipt);

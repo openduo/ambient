@@ -63,7 +63,7 @@ describe("loadRoomNotes tri-state", () => {
 });
 
 describe("the notes the judge receives", () => {
-  const PEOPLE = "张三是房东。";
+  const PEOPLE = "f2 是张三。";
 
   it("are the room notes exactly as today when the tenant notes do not exist", () => {
     const dir = tempRoom();

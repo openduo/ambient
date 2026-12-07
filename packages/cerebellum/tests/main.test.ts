@@ -852,6 +852,33 @@ describe("room-scoped collaborators outlive a connection", () => {
     expect(judgeFor("office")).not.toBe(judgeFor("macbookpro2026"));
   });
 
+  /** The tenant keys the room's face library, so it must reach the room's sight. */
+  it("hands the open's tenant through the ports and the judge to the room's sight", () => {
+    const asked: Array<[string, string | undefined]> = [];
+    const sightFor = (room: string, tenant?: string) => {
+      asked.push([room, tenant]);
+      return null;
+    };
+    const ports = createPorts(
+      config,
+      "office",
+      {
+        voiceLibraryFor: () => ({}) as VoiceLibrary,
+        ownerTemplateFor: () => null,
+        judgeFor: createJudgeFactory(config, undefined, sightFor),
+        uttIdFor: createUttIdFactory(),
+        newVoiceDetector: () => new Promise<VoiceDetector>(() => {}),
+        sightFor
+      },
+      "home"
+    );
+    ports.perception.close();
+    expect(asked).toEqual([
+      ["office", "home"],
+      ["office", "home"]
+    ]);
+  });
+
   /** Exact IDs prove reconnect continues the sequence without restarting or skipping. */
   it("continues the id sequence across connections of one room", () => {
     const uttIdFor = createUttIdFactory();

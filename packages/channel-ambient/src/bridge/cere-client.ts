@@ -41,6 +41,11 @@ export type CereClientOptions = {
   onReopen: () => void;
   /** Excludes intentional `stop()`. */
   onDisconnect?: () => void;
+  /**
+   * The heartbeat missed: the link is dead, and closing it may take as long as the close
+   * handshake's timeout. Called once, when the close starts; `onDisconnect` follows when it ends.
+   */
+  onStall?: () => void;
   onFrame: (frame: CereDownlinkFrame) => void;
   onAudio: (packet: Uint8Array) => void;
   /** Dropped uplink duration in milliseconds. */
@@ -503,6 +508,7 @@ export class CerebellumClient {
          */
         this.socketOpen = false;
         this.socket?.close();
+        this.opts.onStall?.();
         return;
       }
       this.pongPending = true;

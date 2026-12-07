@@ -75,7 +75,7 @@ export function buildRoomNotesBlock(notesPath: string): string {
 export function buildTenantNotesBlock(notesPath: string): string {
   return [
     `<ambient-tenant-notes path="${escapeXmlAttribute(notesPath)}">`,
-    "Who people are, shared by every room of this tenant, is the file at path; write and edit it there.",
+    "Who a face number is, shared by every room of this tenant, is the file at path; write and edit it there.",
     "Voice numbers do not go there: they belong to the room notes.",
     "The file may not exist yet: that only means nobody has been recognised yet, not an error.",
     "</ambient-tenant-notes>"
@@ -315,5 +315,36 @@ export function buildTypedBlock(
     "",
     neutralizeClosing(text, "</ambient-typed>"),
     "</ambient-typed>"
+  ].join("\n");
+}
+
+/**
+ * The camera picture of this turn: attached, labelled with face ids, and the raw picture's path for
+ * detail. The kind doctrine explains the block; a room whose doctrine predates it (`explain`) gets
+ * the explanation in the block itself.
+ */
+export function buildCameraBlock(input: {
+  /** Capture time, ms since the epoch. */
+  at: number;
+  /** The same moment at full resolution, unlabelled; null when the channel did not keep it. */
+  raw: string | null;
+  /** Neither the kind doctrine nor the room's descriptor mentions `<ambient-camera>`. */
+  explain: boolean;
+}): string {
+  const attrs = [
+    `at="${escapeXmlAttribute(new Date(input.at).toISOString())}"`,
+    ...(input.raw ? [`raw="${escapeXmlAttribute(input.raw)}"`] : [])
+  ];
+  if (!input.explain) return `<ambient-camera ${attrs.join(" ")}/>`;
+  return [
+    `<ambient-camera ${attrs.join(" ")}>`,
+    "The attached picture is the room camera at that time, scaled down.",
+    "Faces the cerebellum found are boxed and labelled: f<n> is an anonymous face id, and ? is a face too small or too turned to identify.",
+    ...(input.raw
+      ? [
+          "raw is the same moment at full resolution, without labels: read it with your Read tool when you need detail."
+        ]
+      : []),
+    "</ambient-camera>"
   ].join("\n");
 }
