@@ -215,7 +215,7 @@ export function createTransport(deps) {
       if (deps.onCameraFrame?.(m)) return;
       if (m.type === "stop_audio") {
         const id = state.roomPlayback;
-        if (id && !id.startsWith("s") && (!m.speech_id || m.speech_id === id)) {
+        if (id && (!m.speech_id || m.speech_id === id)) {
           state.roomPlayback = null;
           render();
         }

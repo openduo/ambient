@@ -628,12 +628,15 @@ export type EdgeSpeechFrame = { type: "speech"; speech_id: string };
  * it otherwise. The edge acts on its own facts:
  *
  * ```
- * c-… → actually stop
- * s…  → let it finish naturally (UX: filler speech lasts 1–2 seconds; cutting it sounds worse)
+ * an id → stop that speech, whoever wrote it (a brain answer `c-…` or cerebellum speech `s…`)
+ * no id → stop whatever plays
  * nothing playing → no-op
  * ```
  *
- * Local hush still stops every stream, including cerebellum-initiated filler.
+ * Cerebellum speech is not exempt: fillers, local replies and lines have no bound on their length.
+ * The channel also sends the cerebellum `cancel` for every speech it stops, so an edge that keeps
+ * playing a stopped speech plays audio that no account counts as heard. Local hush stops every
+ * stream as well.
  */
 export type EdgeStopAudioFrame = {
   type: "stop_audio";

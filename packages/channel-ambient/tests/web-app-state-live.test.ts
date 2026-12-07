@@ -151,6 +151,15 @@ describe("source-backed app state", () => {
     expect(h.onFrame).toHaveBeenCalledWith(fact);
   });
 
+  it("a stop for the room's cerebellum speech ends its peer activity too", () => {
+    const h = transportHarness();
+    h.state.role = "peer";
+    h.frame({ type: "playback", speech_id: "s000042", played_ms: 250, state: "playing" });
+    expect(avatarMode(h.state, false)).toBe("tts");
+    h.frame({ type: "stop_audio", speech_id: "s000042", reason: "hush" });
+    expect(avatarMode(h.state, false)).not.toBe("tts");
+  });
+
   it("labels the live and restored transcript with its actual V speaker", async () => {
     const h = transportHarness();
     h.frame({ type: "transcript", row: { speaker: "V3", text: "Hello" } });

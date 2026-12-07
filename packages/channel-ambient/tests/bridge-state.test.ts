@@ -1536,3 +1536,113 @@ describe("playback feedback: what each event stops and reports", () => {
     expect(job.ctx.queue.map((q) => q.anchor)).toEqual(["job-9"]);
   });
 });
+
+/**
+ * Nothing leaves `playing` silently. Whenever a step lets the playing speech go, cerebellum speech
+ * included, it either stops it (`interrupt` with its id, which the runtime turns into `stop_audio`
+ * and `cancel`), ends it at a sentence end (`end_at_sentence`, which cancels it), or the event is
+ * its own terminal: played in full, failed, or the cerebellum link lost.
+ */
+describe("every step that lets the playing speech go stops it, unless it already ended", () => {
+  const filler = (): BridgeCtx => ({
+    ...initialCtx(),
+    state: "SPEAKING",
+    working: true,
+    playing: { speechId: "s41", uttId: "u18", key: "s41", order: null }
+  });
+  const fillerWithQueue = (): BridgeCtx => ({
+    ...filler(),
+    queue: [{ anchor: "u18", uttId: "u18", order: 1, text: "答案", speechId: "c-u18" }]
+  });
+  const answer = (): BridgeCtx => ({
+    ...initialCtx(),
+    state: "SPEAKING",
+    working: true,
+    playing: { speechId: "c-u18", uttId: "u18", key: "u18", answer: true, order: 1 }
+  });
+  const stoppingAnswer = (): BridgeCtx => ({
+    ...answer(),
+    playing: { ...answer().playing!, marks: true, stopping: true }
+  });
+  const starts: Record<string, () => BridgeCtx> = {
+    filler,
+    fillerWithQueue,
+    answer,
+    stoppingAnswer
+  };
+
+  /** Every event kind, aimed at the playing speech and away from it. */
+  const events = (playing: string): Record<BridgeEvent["t"], BridgeEvent[]> => ({
+    speech_start: [{ t: "speech_start", uttId: "u30" }],
+    speech_end: [{ t: "speech_end", uttId: "u30" }],
+    action_ignore: [{ t: "action_ignore", uttId: "u30" }],
+    action_ack: [{ t: "action_ack", uttId: "u30", speechId: "s50" }],
+    early_reaction: [
+      { t: "early_reaction", uttId: "u30", speechId: "s50" },
+      { t: "early_reaction", uttId: "u18", speechId: "s50" }
+    ],
+    action_ingress: [
+      { t: "action_ingress", uttId: "u30", text: "x" },
+      { t: "action_ingress", uttId: "u30", text: "x", reaction: { speechId: "s50" } },
+      { t: "action_ingress", uttId: "u18", text: "x" },
+      { t: "action_ingress", uttId: "u18", text: "x", reaction: { speechId: "s50" } }
+    ],
+    output: [
+      { t: "output", uttId: "u30", eventId: "e30", text: "y", order: 2, speechId: "c-u30" },
+      { t: "output", uttId: "u10", eventId: "e10", text: "y", order: 0, speechId: "c-u10" },
+      { t: "output", uttId: null, eventId: "job", text: "y", order: null, speechId: "c-job" }
+    ],
+    speech_marks: [{ t: "speech_marks", speechId: playing }],
+    sentence_stop: [{ t: "sentence_stop", speechId: playing }],
+    playback_done: [
+      { t: "playback_done", speechId: playing },
+      { t: "playback_done", speechId: "other" }
+    ],
+    speak_error: [
+      { t: "speak_error", speechId: playing },
+      { t: "speak_error", speechId: "other" }
+    ],
+    hush: [{ t: "hush" }],
+    inject: [{ t: "inject", uttId: "m1", text: "typed" }],
+    mute: [
+      { t: "mute", on: false },
+      { t: "mute", on: true }
+    ],
+    working: [
+      { t: "working", on: false },
+      { t: "working", on: true }
+    ],
+    peer_disconnect: [{ t: "peer_disconnect" }],
+    edge_interrupted: [
+      { t: "edge_interrupted", speechId: playing },
+      { t: "edge_interrupted", speechId: "other" }
+    ],
+    withdraw: [
+      { t: "withdraw", speechId: playing },
+      { t: "withdraw", speechId: "c-u18" }
+    ],
+    master_disconnect_promoted: [{ t: "master_disconnect_promoted" }],
+    master_disconnect_no_successor: [{ t: "master_disconnect_no_successor" }],
+    cerebellum_disconnect: [{ t: "cerebellum_disconnect" }]
+  });
+
+  for (const [name, start] of Object.entries(starts)) {
+    const playing = start().playing!.speechId;
+    for (const ev of Object.values(events(playing)).flat()) {
+      it(`${name} × ${JSON.stringify(ev)}`, () => {
+        const r = step(start(), ev);
+        if (r.ctx.playing?.speechId === playing) return;
+        const ownTerminal =
+          ((ev.t === "playback_done" || ev.t === "speak_error") && ev.speechId === playing) ||
+          ev.t === "cerebellum_disconnect";
+        const stopped = r.effects.some(
+          (f) =>
+            (f.e === "interrupt" || f.e === "end_at_sentence") &&
+            "speechId" in f &&
+            f.speechId === playing
+        );
+        expect(ownTerminal || stopped).toBe(true);
+      });
+    }
+  }
+});

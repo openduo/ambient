@@ -8,7 +8,6 @@
 
 import {
   CERE_PROTOCOL_MAJOR,
-  CERE_SPEECH_PREFIX,
   CHANNEL_SPEECH_PREFIX,
   DUODUO_LABEL,
   createSpeechMarkupFilter,
@@ -2140,9 +2139,13 @@ export class BridgeRuntime {
         break;
 
       case "interrupt":
-        // Let filler speech finish; user interruption still stops brain answers.
-        if (effect.speechId?.startsWith(CERE_SPEECH_PREFIX)) break;
-        // Without an id the edge still owns the current clip and can stop it.
+        /**
+         * Every speech the reducer stops is stopped, whoever wrote it: the reducer has already let
+         * it go, so the edge and the cerebellum must let it go too. The cerebellum's `cancel` also
+         * closes its playback account, which otherwise stays open when the edge's reports stop
+         * short of the speech's end.
+         * Without an id the edge still owns the current clip and can stop it.
+         */
         this.deps.edge.broadcast({
           type: "stop_audio",
           ...(effect.speechId !== undefined ? { speech_id: effect.speechId } : {}),

@@ -642,11 +642,11 @@ describe("interruption: stop the edge first, then the cerebellum", () => {
 });
 
 /**
- * UX: fillers (`s…`) play to the end. Brain answers (`c-…`) still stop.
- * Both legs must stay quiet for a filler — `stop_audio` or `cancel` alone
- * still cuts the clip.
+ * A stop cuts every speech, whoever wrote it. Cerebellum speech (`s…`: a filler, a reply, a line)
+ * is stopped on the edge and cancelled upstream like a brain answer: the reducer has already let it
+ * go, and the cerebellum's `cancel` is what closes its playback account.
  */
-describe("fillers play out; answers stop", () => {
+describe("every stop cuts cerebellum speech as well as answers", () => {
   const stopIds = (h: ReturnType<typeof makeRuntime>) =>
     h.broadcasts
       .filter((f) => (f as { type?: string }).type === "stop_audio")
@@ -656,20 +656,110 @@ describe("fillers play out; answers stop", () => {
       .filter((f) => f.ev === "cancel")
       .map((f) => (f as { speech_id: string }).speech_id);
 
-  it("filler playing + barge-in ⇒ no stop, no cancel", () => {
-    const h = makeRuntime();
-    h.rt.dispatch({ t: "action_ack", uttId: "u18", speechId: "s41" });
-    h.rt.dispatch({ t: "action_ingress", uttId: "u20", text: "打断" });
-    expect(stopIds(h)).not.toContain("s41");
-    expect(cancelIds(h)).not.toContain("s41");
-  });
-
-  it("filler playing + hush ⇒ still plays out", () => {
+  it("hush while cerebellum speech plays ⇒ the edge is stopped and the cerebellum cancels it", () => {
     const h = makeRuntime();
     h.rt.dispatch({ t: "action_ack", uttId: "u18", speechId: "s41" });
     h.rt.dispatch({ t: "hush" });
-    expect(stopIds(h)).not.toContain("s41");
-    expect(cancelIds(h)).not.toContain("s41");
+    expect(h.broadcasts).toContainEqual({ type: "stop_audio", speech_id: "s41", reason: "hush" });
+    expect(h.cereFrames).toContainEqual({ ev: "cancel", speech_id: "s41", reason: "hush" });
+    expect(h.rt.state().playing).toBeNull();
+    expect(h.rt.state().state).not.toBe("SPEAKING");
+  });
+
+  it("the cut drops the audio still held for it; the next speech's audio flows", () => {
+    const e = makeHubEdge();
+    const h = makeRuntime({ edge: e.edge });
+    h.rt.dispatch({ t: "action_ack", uttId: "u18", speechId: "s41" });
+    h.rt.onCerebellumFrame({ ev: "speak_begin", speech_id: "s41" });
+    for (let i = 0; i < 10; i += 1) h.rt.forwardDownlink(new Uint8Array([1]));
+    expect(e.delivered()).toBe(5);
+
+    h.rt.dispatch({ t: "hush" });
+    expect(e.log).toContain("frame:stop_audio");
+    // A watermark of the cut speech releases nothing: its held packets are gone.
+    h.rt.onEdgeFrame({ type: "played", speech_id: "s41", ms: 100 });
+    expect(e.delivered()).toBe(5);
+
+    h.rt.onBrainOutput({ eventId: "job-1", text: "提醒" });
+    const answer = h.cereFrames.find((f) => f.ev === "speak")!.speech_id;
+    h.rt.onCerebellumFrame({ ev: "speak_begin", speech_id: answer });
+    h.rt.forwardDownlink(new Uint8Array([2]));
+    const decl = e.log.lastIndexOf("frame:speech");
+    expect(e.log.slice(decl + 1).filter((l) => l.startsWith("audio:"))).toEqual(["audio:2"]);
+  });
+
+  it("the receipt of a cut cerebellum speech writes no row and reports nothing to the brain", async () => {
+    const h = makeRuntime();
+    h.rt.dispatch({ t: "action_ack", uttId: "u18", speechId: "s41" });
+    h.rt.onEdgeFrame({ type: "played", speech_id: "s41", ms: 200 });
+    h.rt.dispatch({ t: "hush" });
+    h.rt.onCerebellumFrame({
+      ev: "cancel_ack",
+      speech_id: "s41",
+      played_ms: 200,
+      audio_ms: 900,
+      heard_text: "嗯"
+    });
+    await Promise.resolve();
+    // The cerebellum writes the truncated row of its own speech; the channel adds none.
+    expect(h.imlog).toEqual([]);
+    expect(h.ingressCalls).toEqual([]);
+    // The surfaces still learn it was cut.
+    expect(h.broadcasts).toContainEqual({ type: "tts_interrupted", speech_id: "s41", heard: "嗯" });
+  });
+
+  it("two stops in a row: one cut and one cancel, then an id-less stop, and nothing stays playing", () => {
+    const h = makeRuntime();
+    h.rt.dispatch({ t: "action_ack", uttId: "u18", speechId: "s41" });
+    h.rt.onCerebellumFrame({ ev: "speak_done", speech_id: "s41", audio_ms: 28_000 });
+    h.rt.dispatch({ t: "hush" });
+    h.rt.dispatch({ t: "hush" });
+    expect(stopIds(h)).toEqual(["s41", undefined]);
+    expect(cancelIds(h)).toEqual(["s41"]);
+    // Late watermarks of the cut speech settle nothing and start nothing.
+    h.rt.onEdgeFrame({ type: "played", speech_id: "s41", ms: 22_000 });
+    h.rt.onEdgeFrame({ type: "played", speech_id: "s41", ms: 28_000 });
+    expect(h.rt.state().playing).toBeNull();
+    expect(h.rt.state().state).not.toBe("SPEAKING");
+    expect(cancelIds(h)).toEqual(["s41"]);
+  });
+
+  it("a hand-off cuts cerebellum speech of an older input, and the brain hears nothing of it", async () => {
+    const h = makeRuntime();
+    h.rt.dispatch({ t: "action_ack", uttId: "u18", speechId: "s41" });
+    h.rt.dispatch({ t: "action_ingress", uttId: "u20", text: "打断" });
+    expect(h.broadcasts).toContainEqual({
+      type: "stop_audio",
+      speech_id: "s41",
+      reason: "barge_in"
+    });
+    expect(cancelIds(h)).toEqual(["s41"]);
+    await vi.waitFor(() => expect(h.ingressCalls).toHaveLength(1));
+    expect(h.ingressCalls[0]!.note ?? "").not.toContain("<ambient-playback");
+  });
+
+  it("a hand-off with its own filler cuts the older speech and plays the filler uncut", () => {
+    const h = makeRuntime();
+    h.rt.dispatch({ t: "action_ack", uttId: "u18", speechId: "s41" });
+    h.rt.dispatch({
+      t: "action_ingress",
+      uttId: "u20",
+      text: "打断",
+      reaction: { speechId: "s42" }
+    });
+    expect(stopIds(h)).toEqual(["s41"]);
+    expect(cancelIds(h)).toEqual(["s41"]);
+    expect(h.masterFrames.at(-1)).toEqual({ type: "speech", speech_id: "s42" });
+    expect(h.rt.state().playing?.speechId).toBe("s42");
+  });
+
+  it("a hand-off never cuts its own early filler", () => {
+    const h = makeRuntime();
+    h.rt.dispatch({ t: "early_reaction", uttId: "u20", speechId: "s42" });
+    h.rt.dispatch({ t: "action_ingress", uttId: "u20", text: "问题" });
+    expect(stopIds(h)).toEqual([]);
+    expect(cancelIds(h)).toEqual([]);
+    expect(h.rt.state().playing?.speechId).toBe("s42");
   });
 
   it("brain answer still stops", () => {
@@ -686,6 +776,94 @@ describe("fillers play out; answers stop", () => {
     h.rt.dispatch({ t: "action_ingress", uttId: "u20", text: "打断" });
     expect(stopIds(h)).toContain(sid("u18"));
     expect(cancelIds(h)).toContain(sid("u18"));
+  });
+
+  it("a press on the device over cerebellum speech stops it and cancels it", () => {
+    const h = makeRuntime();
+    h.rt.dispatch({ t: "action_ack", uttId: "u18", speechId: "s41" });
+    h.rt.onEdgeFrame({ type: "interrupted", speech_id: "s41" });
+    expect(h.broadcasts).toContainEqual({
+      type: "stop_audio",
+      speech_id: "s41",
+      reason: "barge_in"
+    });
+    expect(cancelIds(h)).toEqual(["s41"]);
+    expect(h.rt.state().playing).toBeNull();
+  });
+
+  for (const t of ["master_disconnect_promoted", "master_disconnect_no_successor"] as const) {
+    it(`${t} over cerebellum speech cancels it upstream`, () => {
+      const h = makeRuntime();
+      h.rt.dispatch({ t: "action_ack", uttId: "u18", speechId: "s41" });
+      h.rt.dispatch({ t });
+      expect(stopIds(h)).toEqual(["s41"]);
+      expect(cancelIds(h)).toEqual(["s41"]);
+      expect(h.rt.state().playing).toBeNull();
+    });
+  }
+
+  /**
+   * Synthesis can still be sending the cut speech until its `cancel` lands. Those packets are
+   * written up to one in-flight window (an edge that obeyed the stop drops them), the rest wait in
+   * the hub and are dropped at the next declaration, and none reaches the next speech.
+   */
+  it("packets of the cut speech arriving after the stop never reach the next speech", () => {
+    const e = makeHubEdge({ maxInflightMs: 100 });
+    const h = makeRuntime({ edge: e.edge });
+    h.rt.dispatch({ t: "action_ack", uttId: "u18", speechId: "s41" });
+    h.rt.onCerebellumFrame({ ev: "speak_begin", speech_id: "s41" });
+    for (let i = 0; i < 3; i += 1) h.rt.forwardDownlink(new Uint8Array([1]));
+    h.rt.dispatch({ t: "hush" });
+    const atStop = e.delivered();
+    for (let i = 0; i < 10; i += 1) h.rt.forwardDownlink(new Uint8Array([1]));
+    // One in-flight window (5 × 20 ms) is written; the rest is held.
+    expect(e.delivered()).toBe(atStop + 5);
+
+    h.rt.onBrainOutput({ eventId: "job-1", text: "提醒" });
+    const decl = e.log.lastIndexOf("frame:speech");
+    // Still the cut speech's packets: before the next speech's `speak_begin` they wait in the pen.
+    h.rt.forwardDownlink(new Uint8Array([1]));
+    const answer = h.cereFrames.find((f) => f.ev === "speak")!.speech_id;
+    h.rt.onCerebellumFrame({ ev: "speak_begin", speech_id: answer });
+    for (let i = 0; i < 2; i += 1) h.rt.forwardDownlink(new Uint8Array([2]));
+    expect(e.log.slice(decl + 1).filter((l) => l.startsWith("audio:"))).toEqual([
+      "audio:2",
+      "audio:2"
+    ]);
+  });
+
+  /**
+   * An edge built before this rule ignores a stop for cerebellum speech and plays it to its end.
+   * The channel has let it go and the cerebellum has its `cancel`: its reports settle nothing, and
+   * the next speech is declared and fed as usual.
+   */
+  it("an edge that ignores the stop: its reports change nothing, and the next answer plays", () => {
+    const e = makeHubEdge();
+    const h = makeRuntime({ edge: e.edge });
+    h.rt.dispatch({ t: "action_ack", uttId: "u18", speechId: "s41" });
+    h.rt.onCerebellumFrame({ ev: "speak_begin", speech_id: "s41" });
+    for (let i = 0; i < 10; i += 1) h.rt.forwardDownlink(new Uint8Array([1]));
+    h.rt.onCerebellumFrame({ ev: "speak_done", speech_id: "s41", audio_ms: 200 });
+    h.rt.dispatch({ t: "hush" });
+    // The old edge drains what it holds and reports it, as if no stop had come.
+    h.rt.onEdgeFrame({ type: "played", speech_id: "s41", ms: 60 });
+    h.rt.onEdgeFrame({ type: "played", speech_id: "s41", ms: 100 });
+    expect(h.rt.state().state).not.toBe("SPEAKING");
+    expect(h.broadcasts.filter((f) => f.type === "playback" && f.speech_id === "s41")).toEqual([]);
+    expect(cancelIds(h)).toEqual(["s41"]);
+
+    h.rt.onBrainOutput({ eventId: "job-1", text: "提醒" });
+    const answer = h.cereFrames.find((f) => f.ev === "speak")!.speech_id;
+    expect(h.rt.state().playing?.speechId).toBe(answer);
+    h.rt.onCerebellumFrame({ ev: "speak_begin", speech_id: answer });
+    for (let i = 0; i < 3; i += 1) h.rt.forwardDownlink(new Uint8Array([2]));
+    h.rt.onCerebellumFrame({ ev: "speak_done", speech_id: answer, audio_ms: 60 });
+    // A late report of the cut speech is not the answer's progress.
+    h.rt.onEdgeFrame({ type: "played", speech_id: "s41", ms: 200 });
+    expect(h.rt.state().playing?.speechId).toBe(answer);
+    h.rt.onEdgeFrame({ type: "played", speech_id: answer, ms: 60 });
+    expect(h.rt.state().playing).toBeNull();
+    expect(e.log.filter((l) => l === "audio:2")).toHaveLength(3);
   });
 });
 

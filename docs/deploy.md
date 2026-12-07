@@ -316,8 +316,10 @@ What the playback reports rely on, and what they do not guard:
   end, so a speech service that keeps failing cannot start one turn after another.
 - A flapping device or cerebellum link produces one report after another. No code limits them:
   the doctrine tells the brain to read each report as a report, not a request.
-- Every judge ingress cuts the playing answer, as a barge-in. The judge's filler for that input is
-  dropped while an answer plays, so the input reaches the brain with no filler spoken.
+- Every judge ingress cuts the playing speech, as a barge-in: a brain answer or the cerebellum's
+  own speech (a filler, a reply, a line) alike, except the filler of that same input. The judge's
+  filler for that input is dropped while a speech plays, so the input reaches the brain with no
+  filler spoken.
 - When the playing device goes away and another device takes over, only the playing answer is cut
   and reported (`device_lost`); the answers waiting behind it still play on the new device. This is
   the one interruption that leaves the queue: a room usually has one device, and one that does take
@@ -1295,6 +1297,14 @@ What each mismatch looks like:
 
 `api` on `ready` is a major: it changes only with an incompatible client-API change. There is no
 minimum-build table and no server-side version policy.
+
+A stop (`stop_audio`) cuts every speech, the cerebellum's own speech included, and the channel
+tells the cerebellum `cancel` for each one it cuts. An edge built before this rule ignores a stop
+for a cerebellum speech (`s…`): it plays the audio it already holds, at most the downlink in-flight
+window (`downlink_max_inflight_ms`), and then goes silent, because the channel drops the rest of
+that speech at the stop. Nothing waits on it: the cerebellum stops counting that speech as playing
+when it receives the `cancel`, so for those few seconds the room may hear it while the cerebellum
+reads the mouth as idle. Update such an edge so that the stop also silences it.
 
 After any restart of a cerebellum with sight, including a host reboot, check its log for
 `sight off`: a vision part that failed its start check (an ffmpeg without the H.264 decoder, say)

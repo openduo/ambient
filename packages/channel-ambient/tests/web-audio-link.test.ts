@@ -189,7 +189,6 @@ describe("stop_audio: stop, clear, report no more", () => {
   });
 });
 
-/** Remote interruption cuts brain answers but lets cerebellum fillers finish; local mute cuts both, including queued audio. */
 /** A remote stop clears fillers as well as answers, like a local mute. */
 describe("remote stop and local mute cut answers and fillers alike", () => {
   for (const [what, id] of [
