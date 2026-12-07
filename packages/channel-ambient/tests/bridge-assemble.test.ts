@@ -7,7 +7,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import type { ChannelCommandParams, ChannelIngressParams } from "@openduo/protocol";
-import { MEDIA_KIND_AUDIO, type CereDownlinkFrame } from "@openduo/ambient-protocol";
+import {
+  MEDIA_KIND_AUDIO,
+  type AmbientVoiceSource,
+  type CereDownlinkFrame
+} from "@openduo/ambient-protocol";
 
 import {
   createAmbientBridge,
@@ -831,6 +835,46 @@ describe("surface frame", () => {
     const text = h.ingressCalls[0]!.text ?? "";
     expect(text).toContain('<ambient-surface display="passport" spoken="false">');
     expect(text).not.toContain('display="phone"');
+  });
+
+  it("carries a screen the capture owner described, without its unknown keys", async () => {
+    const h = build();
+    const { port } = boot(h);
+    const display = { width_px: 466, height_px: 466, format: "plain", scroll: true };
+    port.text(
+      JSON.stringify({ type: "surface", display: { ...display, model: "x9" }, spoken: true })
+    );
+    h.cere.say({
+      ev: "action",
+      action: "ingress",
+      utt_id: "u20",
+      text: "查电话",
+      why: "wake word detected"
+    });
+    await vi.waitFor(() => expect(h.ingressCalls).toHaveLength(1));
+    const text = h.ingressCalls[0]!.text ?? "";
+    expect(text).toContain('<ambient-surface display="screen" spoken="true">');
+    expect(text).toContain("a screen of 466x466 pixels");
+    expect(text).not.toContain("x9");
+  });
+
+  it("keeps the previous surface when a frame's screen is malformed", async () => {
+    const h = build();
+    const { port } = boot(h);
+    port.text(JSON.stringify({ type: "surface", display: "passport", spoken: false }));
+    const bad = { width_px: 0, height_px: 466, format: "plain", scroll: true };
+    port.text(JSON.stringify({ type: "surface", display: bad, spoken: true }));
+    h.cere.say({
+      ev: "action",
+      action: "ingress",
+      utt_id: "u21",
+      text: "查电话",
+      why: "wake word detected"
+    });
+    await vi.waitFor(() => expect(h.ingressCalls).toHaveLength(1));
+    expect(h.ingressCalls[0]!.text ?? "").toContain(
+      '<ambient-surface display="passport" spoken="false">'
+    );
   });
 });
 
@@ -1961,8 +2005,8 @@ describe("voice messages", () => {
     h.cere.say({ ev: "voice_transcribed", id: last.id, ...result } as CereDownlinkFrame);
   }
 
-  function sendVoice(h: Harness, id = newKey()) {
-    const result = h.bridge.submitMessage({ kind: "voice", id, source: "passport", packets: clip });
+  function sendVoice(h: Harness, id = newKey(), source: AmbientVoiceSource = "passport") {
+    const result = h.bridge.submitMessage({ kind: "voice", id, source, packets: clip });
     if (!result.ok) throw new Error(result.error);
     return result.receipt;
   }
@@ -2014,6 +2058,20 @@ describe("voice messages", () => {
     expect(h.transcriptEchoes).toEqual([]);
     // The judge already has the message; it is not told again as text.
     expect(textFrames(h)).toEqual([]);
+  });
+
+  it("carries a device source to the cerebellum, the row and the brain", async () => {
+    const h = started();
+    const receipt = sendVoice(h, newKey(), "device");
+    expect(parts(h)[0]).toMatchObject({ id: receipt.message_id, source: "device" });
+    answer(h, { ok: true, text: "明天几点开会" });
+    await admitted(h, 1);
+    const sent = h.ingressCalls[0]!.text ?? "";
+    expect(sent).toContain('source="device"');
+    expect(sent).toContain("on a standalone device, by pressing its talk button");
+    expect(recordRows(h)).toEqual([
+      expect.objectContaining({ utt_id: receipt.message_id, voice_source: "device" })
+    ]);
   });
 
   it("delivers the recognition when the link goes after it", async () => {

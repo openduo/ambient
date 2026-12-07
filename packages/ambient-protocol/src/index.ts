@@ -214,13 +214,14 @@ export type MessageFailureReason =
   "empty_transcript" | "asr_failed" | "perception_unavailable" | "brain_unreachable";
 
 /**
- * Where a voice message was spoken: the pocket accessory, or the phone app's own microphone. A
- * voice message is speech addressed to the brain by a deliberate press; it is not room audio.
+ * Where a voice message was spoken: the pocket accessory, the phone app's own microphone, or a
+ * standalone device that is paired to the room itself, with no phone relaying it. A voice message
+ * is speech addressed to the brain by a deliberate press; it is not room audio.
  */
-export type AmbientVoiceSource = "passport" | "phone";
+export type AmbientVoiceSource = "passport" | "phone" | "device";
 
 export function isAmbientVoiceSource(value: unknown): value is AmbientVoiceSource {
-  return value === "passport" || value === "phone";
+  return value === "passport" || value === "phone" || value === "device";
 }
 
 /**
@@ -230,11 +231,49 @@ export function isAmbientVoiceSource(value: unknown): value is AmbientVoiceSourc
  * - `passport`: the app is not in front and the pocket accessory is linked; its small screen
  *   shows plain text only.
  * - `later`: no screen now; the reply is read in the app later.
+ * - an `AmbientScreen`: the screen the reply is read on, described by what it can show rather than
+ *   by what product it is.
  */
-export type AmbientDisplay = "phone_awake" | "phone" | "passport" | "later";
+export type AmbientDisplay = AmbientNamedDisplay | AmbientScreen;
+
+/** The named displays of the phone app and the pocket accessory. */
+export type AmbientNamedDisplay = "phone_awake" | "phone" | "passport" | "later";
+
+/**
+ * A screen as the edge describes it: its physical size in pixels, whether it renders markdown or
+ * shows plain text, and whether it scrolls text longer than one screen.
+ */
+export type AmbientScreen = {
+  width_px: number;
+  height_px: number;
+  format: "plain" | "markdown";
+  scroll: boolean;
+};
+
+function isNamedDisplay(value: unknown): value is AmbientNamedDisplay {
+  return value === "phone_awake" || value === "phone" || value === "passport" || value === "later";
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) > 0;
+}
+
+/**
+ * The display's known fields when `value` is an `AmbientDisplay`, otherwise `null`. Unknown keys of
+ * a screen are ignored and dropped, as unknown frame fields are, so the shape can grow additively.
+ */
+export function ambientDisplayOf(value: unknown): AmbientDisplay | null {
+  if (isNamedDisplay(value)) return value;
+  if (!isRecord(value)) return null;
+  const { width_px, height_px, format, scroll } = value;
+  if (!isPositiveInteger(width_px) || !isPositiveInteger(height_px)) return null;
+  if (format !== "plain" && format !== "markdown") return null;
+  if (typeof scroll !== "boolean") return null;
+  return { width_px, height_px, format, scroll };
+}
 
 export function isAmbientDisplay(value: unknown): value is AmbientDisplay {
-  return value === "phone_awake" || value === "phone" || value === "passport" || value === "later";
+  return ambientDisplayOf(value) !== null;
 }
 
 /**
@@ -244,12 +283,41 @@ export function isAmbientDisplay(value: unknown): value is AmbientDisplay {
 export type AmbientSurface = { display: AmbientDisplay; spoken: boolean };
 
 /**
+ * The surface's known fields when `value` is an `AmbientSurface` (a `surface` frame included),
+ * otherwise `null`.
+ */
+export function ambientSurfaceOf(value: unknown): AmbientSurface | null {
+  if (!isRecord(value) || typeof value.spoken !== "boolean") return null;
+  const display = ambientDisplayOf(value.display);
+  return display === null ? null : { display, spoken: value.spoken };
+}
+
+/**
  * Optional headers of `POST /api/messages`, typed or voice, sent together: `X-Ambient-Display`
- * holds an `AmbientDisplay`, `X-Ambient-Spoken` holds `0` or `1`. Both absent means the edge
- * reports no surface; one without the other, or any other value, is refused.
+ * holds an `AmbientDisplay`, a named display as itself or a screen as compact JSON;
+ * `X-Ambient-Spoken` holds `0` or `1`. Both absent means the edge reports no surface; one without
+ * the other, or any other value, is refused.
  */
 export const DISPLAY_HEADER = "X-Ambient-Display";
 export const SPOKEN_HEADER = "X-Ambient-Spoken";
+
+/** Encode a display as the `DISPLAY_HEADER` value. */
+export function encodeDisplayHeader(display: AmbientDisplay): string {
+  return typeof display === "string" ? display : JSON.stringify(display);
+}
+
+/** Decode a `DISPLAY_HEADER` value; `null` when it is neither a named display nor a screen. */
+export function decodeDisplayHeader(raw: string): AmbientDisplay | null {
+  if (isNamedDisplay(raw)) return raw;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  // Only a screen travels as JSON; a quoted named display is not a header value.
+  return isRecord(parsed) ? ambientDisplayOf(parsed) : null;
+}
 
 /**
  * Where the person's phone says they arrived and stayed, as the phone's own map service names it.
@@ -1390,7 +1458,7 @@ export function cereRecordValidationError(value: unknown): string | undefined {
           return `${prefix}.${flag} must be a boolean when present`;
       }
       if (row.voice_source !== undefined && !isAmbientVoiceSource(row.voice_source))
-        return `${prefix}.voice_source must be "passport" or "phone" when present`;
+        return `${prefix}.voice_source must be "passport", "phone" or "device" when present`;
     }
     if (!isAttachments(row.attachments, false))
       return `${prefix}.attachments must contain file names and MIME types`;

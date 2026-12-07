@@ -4,8 +4,9 @@
 import type {
   AmbientAttachment,
   AmbientAttachmentName,
-  AmbientDisplay,
+  AmbientNamedDisplay,
   AmbientPlace,
+  AmbientScreen,
   AmbientSurface,
   AmbientVoiceSource
 } from "@openduo/ambient-protocol";
@@ -177,7 +178,8 @@ export function buildRoomContext(input: RoomContextInput): string {
 
 const VOICE_SOURCE_PHRASE: Record<AmbientVoiceSource, string> = {
   passport: "on the pocket device, by holding its talk button",
-  phone: "into the phone app"
+  phone: "into the phone app",
+  device: "on a standalone device, by pressing its talk button"
 };
 
 /**
@@ -196,7 +198,7 @@ export function buildVoiceNoteBlock(at: string, text: string, source: AmbientVoi
   ].join("\n");
 }
 
-const SURFACE_DISPLAY_LINE: Record<AmbientDisplay, string> = {
+const SURFACE_DISPLAY_LINE: Record<AmbientNamedDisplay, string> = {
   phone_awake:
     "The user is looking at the phone app with the screen kept on. Markdown renders fully: headings, lists, tables, code.",
   phone:
@@ -207,11 +209,26 @@ const SURFACE_DISPLAY_LINE: Record<AmbientDisplay, string> = {
     "The user is not looking at a screen now and will read this in the phone app later, starting from a notification preview. Markdown renders; put the key point in the first sentence."
 };
 
+/** A screen by what it can show; no product name, so a new device needs no new branch. */
+function screenLine(screen: AmbientScreen): string {
+  return [
+    `The user will read this reply on a screen of ${screen.width_px}x${screen.height_px} pixels.`,
+    screen.format === "markdown"
+      ? "Markdown renders: headings, lists, tables, code."
+      : "It shows plain text only: markdown symbols appear literally.",
+    screen.scroll
+      ? "Longer text scrolls; put the key point first."
+      : "It does not scroll: text beyond one screen is not seen, so keep it short."
+  ].join(" ");
+}
+
 /** Where the reply will be read and whether it will be heard, as the sending edge reported it. */
 export function buildSurfaceBlock(surface: AmbientSurface): string {
+  const { display } = surface;
+  const named = typeof display === "string";
   return [
-    `<ambient-surface display="${surface.display}" spoken="${surface.spoken}">`,
-    SURFACE_DISPLAY_LINE[surface.display],
+    `<ambient-surface display="${named ? display : "screen"}" spoken="${surface.spoken}">`,
+    named ? SURFACE_DISPLAY_LINE[display] : screenLine(display),
     ...(surface.spoken
       ? ["The reply is also read aloud, so write sentences that still make sense when heard."]
       : []),

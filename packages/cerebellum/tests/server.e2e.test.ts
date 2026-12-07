@@ -503,39 +503,43 @@ describe("voice messages", () => {
    * The clip rides text frames: room audio is the binary lane's only tenant, so the live decoder
    * and segmenter never see a clip packet.
    */
-  it("assembles parts into one clip, answers by id, and keeps the clip off the room's audio", async () => {
-    const port = await boot();
-    const ws = connect(port);
-    await opened(ws);
-    const got = collect(ws);
-    try {
-      ws.send(JSON.stringify(OPEN));
-      await vi.waitFor(() => expect(ports.size).toBe(1));
-      const part = (n: number, last: boolean, packets: string[]) =>
-        JSON.stringify({
-          ev: "voice_message",
-          id: "m-1",
-          part: n,
-          last,
-          packets,
-          ...(n === 0 ? { at: "2026-10-12T08:00:00.000Z", source: "phone" } : {})
-        });
-      ws.send(part(0, false, ["AQ==", "Ag=="]));
-      ws.send(part(1, true, ["Aw=="]));
-      await vi.waitFor(() =>
-        expect(got.frames).toContainEqual({
-          ev: "voice_transcribed",
-          id: "m-1",
-          ok: true,
-          text: "heard 3 packets"
-        })
-      );
-      expect(got.frames.some((f) => (f as { ev?: string }).ev === "voice_cleaned")).toBe(false);
-      expect(ports.get("office")!.perception.audio).toHaveLength(0);
-    } finally {
-      ws.close();
+  // A standalone device's message travels exactly as the phone's; only the source differs.
+  it.each(["phone", "device"])(
+    "assembles parts into one clip, answers by id, and keeps the clip off the room's audio (%s)",
+    async (source) => {
+      const port = await boot();
+      const ws = connect(port);
+      await opened(ws);
+      const got = collect(ws);
+      try {
+        ws.send(JSON.stringify(OPEN));
+        await vi.waitFor(() => expect(ports.size).toBe(1));
+        const part = (n: number, last: boolean, packets: string[]) =>
+          JSON.stringify({
+            ev: "voice_message",
+            id: "m-1",
+            part: n,
+            last,
+            packets,
+            ...(n === 0 ? { at: "2026-10-12T08:00:00.000Z", source } : {})
+          });
+        ws.send(part(0, false, ["AQ==", "Ag=="]));
+        ws.send(part(1, true, ["Aw=="]));
+        await vi.waitFor(() =>
+          expect(got.frames).toContainEqual({
+            ev: "voice_transcribed",
+            id: "m-1",
+            ok: true,
+            text: "heard 3 packets"
+          })
+        );
+        expect(got.frames.some((f) => (f as { ev?: string }).ev === "voice_cleaned")).toBe(false);
+        expect(ports.get("office")!.perception.audio).toHaveLength(0);
+      } finally {
+        ws.close();
+      }
     }
-  });
+  );
 });
 
 describe("one live connection per room", () => {

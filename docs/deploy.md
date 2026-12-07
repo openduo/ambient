@@ -465,14 +465,19 @@ for messages, and the room's `/live` event stream and `/api/imlog` for replies a
 `POST /api/messages` takes one message the sender finished and addressed to the brain. Its
 `Content-Type` picks the body: `application/json` with `{"text": "...", "attachments": [...]}` for a
 typed message, or `application/vnd.ambient.opus-packets` (Opus packets framed as
-`[u16 little-endian length][packet]`) plus `X-Voice-Source: passport | phone` for a voice message.
+`[u16 little-endian length][packet]`) plus `X-Voice-Source: passport | phone | device` for a voice
+message; `device` is a standalone terminal paired to the room itself.
 Either kind may add `X-Ambient-Display: phone_awake | phone | passport | later` and
 `X-Ambient-Spoken: 0 | 1` together: where the sender will show the reply and whether it will play
-it aloud; the channel tells the brain, so the reply fits the screen it lands on. One without the
+it aloud; the channel tells the brain, so the reply fits the screen it lands on. Instead of a name,
+`X-Ambient-Display` may describe the screen as compact JSON,
+`{"width_px":466,"height_px":466,"format":"plain","scroll":true}`: positive integer pixel
+sizes, `format` `plain` or `markdown`, `scroll` a boolean; unknown keys are ignored. One without the
 other, or any other value, is refused with `bad_body`. A message, typed or voice, without them is answered for
 the phone app's screen, unspoken (`display="phone"`, `spoken="false"`), when no surface has its
 mouth on, and always in a `cerebellum: none` room; otherwise the reply is written for speech. A
-`/live` connection reports the same with a `{"type":"surface","display","spoken"}` frame whenever
+`/live` connection reports the same, a name or a screen object as `display`, with a
+`{"type":"surface","display","spoken"}` frame whenever
 it changes, and the capture owner's latest value applies to room speech.
 Either kind may also add `X-Ambient-Place`, the place the sender's phone says the user arrived at
 and stayed: percent-encoded UTF-8 JSON

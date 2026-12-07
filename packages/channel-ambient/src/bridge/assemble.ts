@@ -33,6 +33,7 @@ import {
   LIVE_MEDIA_VERSION,
   MEDIA_KIND_AUDIO,
   MEDIA_KIND_VIDEO,
+  ambientSurfaceOf,
   cameraRequestViolation,
   decodeEdgeMediaFrame,
   encodeAudioFrame,
@@ -1249,7 +1250,9 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
 
           if (frame.type === "surface") {
             const slot = slots.get(socket.id);
-            if (slot) slot.conn.surface = { display: frame.display, spoken: frame.spoken };
+            // A copy of the known fields: a screen's unknown keys never reach the brain.
+            const surface = ambientSurfaceOf(frame);
+            if (slot && surface) slot.conn.surface = surface;
             return;
           }
 

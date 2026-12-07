@@ -27,7 +27,7 @@ import {
   decodeVoiceNoteBody,
   encodeVoiceNoteBody,
   isAmbientVoiceSource,
-  isAmbientDisplay,
+  decodeDisplayHeader,
   DISPLAY_HEADER,
   PLACE_HEADER,
   PUSH_KEY_BYTES,
@@ -44,6 +44,7 @@ import {
   shownRecordRow,
   type AmbientDeviceScope,
   type AmbientPlace,
+  type AmbientVoiceSource,
   type PairResult,
   type SessionNotifyFrame,
   type SessionsUplinkFrame,
@@ -813,12 +814,13 @@ export function createAmbientHttpServer(options: AmbientHttpOptions): AmbientHtt
     if (Number.isFinite(contentLength) && contentLength > limit) return fail(413, "body_too_large");
     const source = req.headers["x-voice-source"];
     if (voice && !isAmbientVoiceSource(source)) return fail(400, "bad_body");
-    const display = req.headers[DISPLAY_HEADER.toLowerCase()];
+    const rawDisplay = req.headers[DISPLAY_HEADER.toLowerCase()];
     const spoken = req.headers[SPOKEN_HEADER.toLowerCase()];
-    const reported = display !== undefined || spoken !== undefined;
-    if (reported && (!isAmbientDisplay(display) || (spoken !== "0" && spoken !== "1")))
+    const reported = rawDisplay !== undefined || spoken !== undefined;
+    const display = typeof rawDisplay === "string" ? decodeDisplayHeader(rawDisplay) : null;
+    if (reported && (display === null || (spoken !== "0" && spoken !== "1")))
       return fail(400, "bad_body");
-    const surface = isAmbientDisplay(display) ? { display, spoken: spoken === "1" } : undefined;
+    const surface = display !== null ? { display, spoken: spoken === "1" } : undefined;
     const place = placeOf(req);
     if (place === null) return fail(400, "bad_body");
     // The sender's own live connections; a place one of them reported may ride this message.
@@ -844,7 +846,7 @@ export function createAmbientHttpServer(options: AmbientHttpOptions): AmbientHtt
       submission = {
         kind: "voice",
         id,
-        source: source as "passport" | "phone",
+        source: source as AmbientVoiceSource,
         packets,
         ...reports
       };

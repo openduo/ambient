@@ -126,6 +126,67 @@ describe("POST /api/messages, voice", () => {
     expect(h.calls[0]).toMatchObject({ surface: { display: "passport", spoken: false } });
   });
 
+  /** A standalone terminal: its own voice source, and its screen as compact JSON. */
+  it("accepts a device voice message with a screen display", async () => {
+    const h = await fixture();
+    const screen = { width_px: 466, height_px: 466, format: "plain", scroll: true };
+    const res = await postVoice(h.base, undefined, {
+      "X-Voice-Source": "device",
+      "X-Ambient-Display": JSON.stringify({ ...screen, model: "ignored" }),
+      "X-Ambient-Spoken": "1"
+    });
+    expect(res.status).toBe(202);
+    expect(h.calls).toEqual([
+      {
+        kind: "voice",
+        id: ID,
+        source: "device",
+        packets: PACKETS,
+        surface: { display: screen, spoken: true }
+      }
+    ]);
+  });
+
+  it("hands a typed message's screen display to the bridge", async () => {
+    const h = await fixture();
+    const screen = { width_px: 480, height_px: 640, format: "markdown", scroll: false };
+    const header = { "X-Ambient-Display": JSON.stringify(screen), "X-Ambient-Spoken": "0" };
+    expect((await postTyped(h.base, { text: "q" }, header)).status).toBe(202);
+    expect(h.calls).toEqual([
+      { kind: "typed", id: ID, text: "q", surface: { display: screen, spoken: false } }
+    ]);
+  });
+
+  it("keeps every legacy display value valid", async () => {
+    for (const display of ["phone_awake", "phone", "passport", "later"]) {
+      const h = await fixture();
+      const header = { "X-Ambient-Display": display, "X-Ambient-Spoken": "1" };
+      expect((await postVoice(h.base, undefined, header)).status).toBe(202);
+      expect(h.calls[0]).toMatchObject({ source: "passport", surface: { display, spoken: true } });
+    }
+  });
+
+  it("refuses a malformed screen as bad_body", async () => {
+    const h = await fixture();
+    const screen = { width_px: 466, height_px: 466, format: "plain", scroll: true };
+    const displays = [
+      { ...screen, width_px: 466.5 },
+      { ...screen, height_px: 0 },
+      { ...screen, width_px: -466 },
+      { ...screen, width_px: "466" },
+      { ...screen, format: "html" },
+      { ...screen, scroll: "yes" },
+      { width_px: 466, height_px: 466, format: "plain" }
+    ].map((display) => JSON.stringify(display));
+    for (const display of [...displays, "{", '"phone"']) {
+      const headers = { "X-Voice-Source": "device", "X-Ambient-Display": display };
+      const res = await postVoice(h.base, undefined, { ...headers, "X-Ambient-Spoken": "1" });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ message_id: ID, error: "bad_body" });
+    }
+    expect(h.calls).toHaveLength(0);
+  });
+
   it("refuses an unknown value, or one surface header without the other, as bad_body", async () => {
     const h = await fixture();
     const cases: Record<string, string>[] = [

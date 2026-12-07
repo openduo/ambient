@@ -215,6 +215,27 @@ describe("voice notes in the brain's view", () => {
     expect(phone).toContain("into the phone app");
     expect(phone).not.toContain("pocket device");
   });
+
+  /** A standalone terminal has no phone and is not the pocket accessory: neither is named. */
+  it("wraps a device voice note without naming a phone or the pocket device", () => {
+    expect(buildVoiceNoteBlock("2026-10-07T00:00:00.000Z", "明天几点开会", "device")).toBe(
+      [
+        '<ambient-voice-note at="2026-10-07T00:00:00.000Z" source="device">',
+        "Spoken to you on a standalone device, by pressing its talk button, not overheard in the room; it is addressed to you.",
+        "The text is speech recognition output and may contain misheard words: if the request is unclear, ask.",
+        "",
+        "明天几点开会",
+        "</ambient-voice-note>"
+      ].join("\n")
+    );
+    const block = buildRoomContext({
+      file: FILE,
+      raw: RAW,
+      since: at(0),
+      rows: [{ at: at(1), speaker: null, kind: "typed", text: "说出来的", voice_source: "device" }]
+    });
+    expect(block).toContain('<typed voice="device">说出来的</typed>');
+  });
 });
 
 /**
@@ -276,6 +297,57 @@ describe("closing sequences inside untrusted text", () => {
       "The reply is also read aloud, so write sentences that still make sense when heard."
     );
     expect(spoken).toHaveLength(4);
+  });
+
+  /** The named displays render exactly as before the screen variant existed. */
+  it.each([
+    [
+      "phone_awake",
+      "The user is looking at the phone app with the screen kept on. Markdown renders fully: headings, lists, tables, code."
+    ],
+    [
+      "phone",
+      "The phone app is open. Markdown renders fully; the screen may lock soon, so put the key point first."
+    ],
+    [
+      "passport",
+      "The user will read this reply on the pocket device's small screen (240x320, about 7 lines visible, scrolled with buttons). It shows plain text only: markdown symbols appear literally. Keep it short."
+    ],
+    [
+      "later",
+      "The user is not looking at a screen now and will read this in the phone app later, starting from a notification preview. Markdown renders; put the key point in the first sentence."
+    ]
+  ] as const)("keeps the %s surface line unchanged", (display, line) => {
+    expect(buildSurfaceBlock({ display, spoken: false })).toBe(
+      [`<ambient-surface display="${display}" spoken="false">`, line, "</ambient-surface>"].join(
+        "\n"
+      )
+    );
+  });
+
+  it("describes a plain, scrolling screen by what it shows, with no product name", () => {
+    const screen = { width_px: 466, height_px: 466, format: "plain", scroll: true } as const;
+    expect(buildSurfaceBlock({ display: screen, spoken: true })).toBe(
+      [
+        '<ambient-surface display="screen" spoken="true">',
+        "The user will read this reply on a screen of 466x466 pixels. It shows plain text only: markdown symbols appear literally. Longer text scrolls; put the key point first.",
+        "The reply is also read aloud, so write sentences that still make sense when heard.",
+        "</ambient-surface>"
+      ].join("\n")
+    );
+  });
+
+  it("describes a markdown screen that does not scroll", () => {
+    const screen = { width_px: 480, height_px: 640, format: "markdown", scroll: false } as const;
+    const block = buildSurfaceBlock({ display: screen, spoken: false });
+    expect(block).toBe(
+      [
+        '<ambient-surface display="screen" spoken="false">',
+        "The user will read this reply on a screen of 480x640 pixels. Markdown renders: headings, lists, tables, code. It does not scroll: text beyond one screen is not seen, so keep it short.",
+        "</ambient-surface>"
+      ].join("\n")
+    );
+    expect(block).not.toMatch(/phone|pocket|passport/i);
   });
 
   it("builds the typed and voice-note blocks byte-identical for normal text", () => {
