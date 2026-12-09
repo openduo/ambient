@@ -274,7 +274,7 @@ function normalize(value: unknown, dir: string): unknown {
     return value
       .split(dir)
       .join("<dir>")
-      .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z/g, "<time>")
+      .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(?:Z|[+-]\d{2}:\d{2})/g, "<time>")
       .replace(/\d{4}-\d{2}-\d{2}/g, "<date>")
       .replace(/\b\d{2}:\d{2}:\d{2}\b/g, "<clock>")
       .replace(/time_span="[^"]*"/g, 'time_span="<span>"');

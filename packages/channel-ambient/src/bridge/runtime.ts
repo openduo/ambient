@@ -56,6 +56,8 @@ import {
   buildPlaceBlock,
   buildPlaybackBlock,
   buildSurfaceBlock,
+  safeStreamingBrainPrefix,
+  stripLeakedProtocolTags,
   type RoomContextRow
 } from "./room-context";
 import type { DeliveryQueue } from "./delivery-queue";
@@ -1426,15 +1428,29 @@ export class BridgeRuntime {
       this.openAnswer(attachmentKey);
       this.addAnswerKey(turn, attachmentKey);
     }
-    if (input.text?.trimStart().startsWith(DRAIN_ERROR_PREFIX)) {
-      this.showFailedTurn({ ...input, text: input.text }, uttId, turn);
-    } else if (input.text) {
-      this.routeBrainOutput({ ...input, text: input.text }, uttId, turn);
+    let brainText = input.text;
+    if (brainText) {
+      const cleaned = stripLeakedProtocolTags(brainText);
+      if (cleaned.truncated) {
+        this.deps.onLog?.("brain output truncated at leaked protocol tag", {
+          eventId: input.eventId,
+          uttId,
+          tag: cleaned.tag,
+          rawLen: brainText.length,
+          keptLen: cleaned.text.length
+        });
+        brainText = cleaned.text;
+      }
+    }
+    if (brainText?.trimStart().startsWith(DRAIN_ERROR_PREFIX)) {
+      this.showFailedTurn({ ...input, text: brainText }, uttId, turn);
+    } else if (brainText) {
+      this.routeBrainOutput({ ...input, text: brainText }, uttId, turn);
     } else {
       // A record with no text still ends its turn's thinking stretch.
       this.thinkingSentAt = null;
     }
-    this.logTurnEnd(input.inReplyToEventId ?? null, turn, "record", input.text?.length ?? 0);
+    this.logTurnEnd(input.inReplyToEventId ?? null, turn, "record", brainText?.length ?? 0);
     const ref: BrainOutputRef = { uttId, messageIds: [...turn.messageIds], attachmentKey };
     this.releaseIfDone(turn);
     this.noteTerminal();
@@ -1559,7 +1575,7 @@ export class BridgeRuntime {
       const replaced = this.live?.recordOnFinal;
       if (this.live && replaced) {
         this.live.recordOnFinal = undefined;
-        replaced.fullText = this.live.raw;
+        replaced.fullText = stripLeakedProtocolTags(this.live.raw).text;
         replaced.needRecord = false;
         this.tryWriteCut(replaced);
       }
@@ -1764,7 +1780,7 @@ export class BridgeRuntime {
   private flushLive(): void {
     const live = this.live;
     if (!live || live.ended) return;
-    const body = live.raw;
+    const { text: body } = safeStreamingBrainPrefix(live.raw);
     if (!body || body.length <= live.sent.length) return;
     const delta = body.slice(live.sent.length);
     live.sent = body;
@@ -1773,8 +1789,8 @@ export class BridgeRuntime {
 
   private flushTail(live: LiveSpeak, finalText: string): void {
     if (live.ended) return;
-    live.raw = finalText;
-    const body = finalText;
+    const { text: body } = stripLeakedProtocolTags(finalText);
+    live.raw = body;
     if (!body || body.length <= live.sent.length) return;
     const delta = body.slice(live.sent.length);
     live.sent = body;

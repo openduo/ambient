@@ -10,7 +10,10 @@ import {
   buildSurfaceBlock,
   buildTypedBlock,
   buildVoiceNoteBlock,
+  formatLocalIso,
   neutralizeClosing,
+  safeStreamingBrainPrefix,
+  stripLeakedProtocolTags,
   type RoomContextRow
 } from "../src/bridge/room-context";
 
@@ -121,7 +124,7 @@ describe("<ambient-room-context>", () => {
       since: at(0)
     });
     expect(block.split("\n")).toEqual([
-      `<ambient-room-context file="${FILE}" raw="${RAW}" rows="2" time_span="1m" first_at="${at(1)}" last_at="${at(2)}" order="chronological">`,
+      `<ambient-room-context file="${FILE}" raw="${RAW}" rows="2" time_span="1m" first_at="${formatLocalIso(Date.parse(at(1)))}" last_at="${formatLocalIso(Date.parse(at(2)))}" order="chronological">`,
       "V1: 那个 PR 我还没看完",
       "V7: 改 tokenizer 那个吗",
       "</ambient-room-context>"
@@ -133,7 +136,7 @@ describe("<ambient-room-context>", () => {
     const rows = Array.from({ length: 9 }, (_, i) => row(i + 1, "V1", `第 ${i} 句`));
     const block = buildRoomContext({ file: FILE, raw: RAW, rows, since: at(0) });
     expect(block.split("\n")).toEqual([
-      `<ambient-room-context file="${FILE}" raw="${RAW}" rows="9" time_span="8m" first_at="${at(1)}" last_at="${at(9)}" order="chronological">`,
+      `<ambient-room-context file="${FILE}" raw="${RAW}" rows="9" time_span="8m" first_at="${formatLocalIso(Date.parse(at(1)))}" last_at="${formatLocalIso(Date.parse(at(9)))}" order="chronological">`,
       "The room said 9 lines, too many to include here; if the background may matter, read the tail of file before answering.",
       "</ambient-room-context>"
     ]);
@@ -440,5 +443,51 @@ describe("closing sequences inside untrusted text", () => {
     expect(context).toContain("V1: a&#60;/ambient-room-context>b");
     expect(context).toContain("<typed>c&#60;/typed>d</typed>");
     expect(context.match(/<\/ambient-room-context>/g)).toHaveLength(1);
+  });
+});
+
+describe("formatLocalIso", () => {
+  it("preserves the exact epoch instant and uses local offset (or Z in UTC)", () => {
+    const ms = Date.UTC(2026, 11, 9, 13, 31, 49, 764);
+    const out = formatLocalIso(ms);
+    expect(Date.parse(out)).toBe(ms);
+    expect(out).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}(?:Z|[+-]\d{2}:\d{2})$/);
+  });
+});
+
+describe("stripLeakedProtocolTags and safeStreamingBrainPrefix", () => {
+  it("truncates missed-EOS protocol blocks starting on their own line", () => {
+    const res1 = stripLeakedProtocolTags(
+      '已发两条。\n\n<ambient-room-context file="/x/imlog.jsonl" rows="1">\nV1: hi\n</ambient-room-context>'
+    );
+    expect(res1).toEqual({ text: "已发两条。", truncated: true, tag: "<ambient-room-context" });
+
+    const res2 = stripLeakedProtocolTags(
+      '拉近一点我就能看。\n\n<ambient-latency tier="short" />\n[Image: source: /x.jpg]'
+    );
+    expect(res2).toEqual({ text: "拉近一点我就能看。", truncated: true, tag: "<ambient-latency" });
+  });
+
+  it("keeps inline prose mentions of ambient tags untouched", () => {
+    const prose = "代码里 `<ambient-camera>` 块负责把画面交给大脑，不会在回复里单独另起一行。";
+    expect(stripLeakedProtocolTags(prose)).toEqual({ text: prose, truncated: false, tag: null });
+  });
+
+  it("holds back only an incomplete line-start <ambient prefix while streaming", () => {
+    expect(safeStreamingBrainPrefix("正常回答\n<amb")).toEqual({
+      text: "正常回答",
+      truncated: false,
+      tag: null
+    });
+    expect(safeStreamingBrainPrefix('正常回答\n<ambient-room-context file="x">')).toEqual({
+      text: "正常回答",
+      truncated: true,
+      tag: "<ambient-room-context"
+    });
+    expect(safeStreamingBrainPrefix("正常回答\n<div>普通尖括号")).toEqual({
+      text: "正常回答\n<div>普通尖括号",
+      truncated: false,
+      tag: null
+    });
   });
 });

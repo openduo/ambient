@@ -54,7 +54,7 @@ import {
 } from "./cere-client";
 import { transcribeViaEndpoint, type TranscriptionEndpoint } from "./asr-client";
 import { createDeliveryQueue } from "./delivery-queue";
-import { buildCameraBlock } from "./room-context";
+import { buildCameraBlock, formatLocalIso } from "./room-context";
 import type { SightCache } from "./sight-cache";
 import { requestSynthesis, type SynthesisRequest, type SynthesisStream } from "./synth-client";
 import { EdgeHub, type EdgeConn } from "./edge-hub";
@@ -617,7 +617,7 @@ export function createAmbientBridge(deps: BridgeDeps): AmbientBridge {
     // Accepted from here on: take the sender's pending place, so no later turn repeats it.
     const pending = takePlaces(input.placeFrom ?? []);
     const place = input.place ?? pending;
-    const at = new Date(now()).toISOString();
+    const at = formatLocalIso(now());
     knownMessages.set(input.id, at);
     openMessages.set(input.id, { id: input.id, state: "accepted" });
     delivery.enqueue(input.id, "message");

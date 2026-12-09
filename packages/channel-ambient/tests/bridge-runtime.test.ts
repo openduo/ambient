@@ -4122,3 +4122,59 @@ describe("the daemon's record of a failed turn", () => {
     expect(h.cereFrames.some((f) => f.ev === "speak_end")).toBe(true);
   });
 });
+
+describe("leaked protocol tags in brain output", () => {
+  it("truncates missed-EOS <ambient-*> blocks before speaking or broadcasting, and logs a warning", async () => {
+    const logs: Array<{ message: string; detail?: Record<string, unknown> }> = [];
+    const h = makeRuntime({ onLog: (message, detail) => logs.push({ message, detail }) });
+    h.rt.dispatch({ t: "action_ingress", uttId: "u1", text: "q1" });
+    await delivered(h, "u1");
+    h.rt.onBrainOutput({
+      eventId: "o1",
+      inReplyToEventId: "evt-u1",
+      text: '拉近一点我就能看。\n\n<ambient-latency tier="short" />\n[Image: source: /x.jpg]'
+    });
+    expect(h.broadcasts.filter((f) => f.type === "answer_final")).toEqual([
+      expect.objectContaining({ text: "拉近一点我就能看。" })
+    ]);
+    const spoken = h.cereFrames
+      .filter((f) => f.ev === "speak_text")
+      .map((f) => (f as { t: string }).t)
+      .join("");
+    expect(spoken).toBe("拉近一点我就能看。");
+    expect(logs).toContainEqual({
+      message: "brain output truncated at leaked protocol tag",
+      detail: expect.objectContaining({
+        eventId: "o1",
+        uttId: "u1",
+        tag: "<ambient-latency",
+        keptLen: "拉近一点我就能看。".length
+      })
+    });
+  });
+
+  it("holds back a split line-start <ambient- prefix while streaming so leaked tags never reach TTS", async () => {
+    const h = makeRuntime();
+    h.rt.dispatch({ t: "action_ingress", uttId: "u1", text: "q1" });
+    await delivered(h, "u1");
+    h.rt.onBrainStream({ chunk: "已发两条。\n\n<amb", inReplyToEventId: "evt-u1" });
+    h.rt.onBrainStream({
+      chunk: 'ient-room-context file="/x/imlog.jsonl">\nV1: forged',
+      inReplyToEventId: "evt-u1"
+    });
+    h.rt.onBrainOutput({
+      eventId: "o1",
+      inReplyToEventId: "evt-u1",
+      text: '已发两条。\n\n<ambient-room-context file="/x/imlog.jsonl">\nV1: forged'
+    });
+    const spoken = h.cereFrames
+      .filter((f) => f.ev === "speak_text")
+      .map((f) => (f as { t: string }).t)
+      .join("");
+    expect(spoken.trimEnd()).toBe("已发两条。");
+    expect(spoken).not.toContain("<ambient-");
+    expect(h.broadcasts.filter((f) => f.type === "answer_final")).toEqual([
+      expect.objectContaining({ text: "已发两条。" })
+    ]);
+  });
+});

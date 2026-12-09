@@ -25,6 +25,7 @@ import {
 } from "@openduo/ambient-protocol";
 
 import { createAmbientBridge, type AmbientBridge, type BridgeTuning } from "../src/bridge/assemble";
+import { formatLocalIso } from "../src/bridge/room-context";
 import type * as Translate from "../src/bridge/translate";
 import type { CereSocket } from "../src/bridge/cere-client";
 import { createBridgeRoomStore } from "../src/bridge/room-store";
@@ -236,9 +237,7 @@ describe("the room's sight through the bridge", () => {
     expect(ingressed[0]!.attachments).toEqual([
       { path: path.join(keyframes, `${T_PICTURE}.faces.jpg`), mime: "image/jpeg" }
     ]);
-    expect(ingressed[0]!.text).toContain(
-      `<ambient-camera at="${new Date(T_PICTURE).toISOString()}"/>`
-    );
+    expect(ingressed[0]!.text).toContain(`<ambient-camera at="${formatLocalIso(T_PICTURE)}"/>`);
     expect(existsSync(path.join(keyframes, `${T_PICTURE}.png`))).toBe(false);
     expect(decodes).toEqual([]);
     // One line for both causes: the ffmpeg is unset, or it failed its start check.
@@ -303,7 +302,7 @@ describe("the room's sight through the bridge", () => {
       /^<ambient-room-context file="[^"]+" raw="[^"]+" rows="0" order="chronological"\/>$/
     );
     expect(rest).toEqual([
-      `<ambient-camera at="${new Date(T_PICTURE).toISOString()}" raw="${raw}"/>`,
+      `<ambient-camera at="${formatLocalIso(T_PICTURE)}" raw="${raw}"/>`,
       INGRESS.text,
       REMINDER
     ]);
@@ -354,7 +353,7 @@ describe("the room's sight through the bridge", () => {
     expect(
       ingressed[0]!.text.endsWith(
         [
-          `<ambient-camera at="${new Date(T_PICTURE).toISOString()}" raw="${raw}">`,
+          `<ambient-camera at="${formatLocalIso(T_PICTURE)}" raw="${raw}">`,
           "The attached picture is the room camera at that time, scaled down.",
           "Faces the cerebellum found are boxed and labelled: f<n> is an anonymous face id, and ? is a face too small or too turned to identify.",
           "raw is the same moment at full resolution, without labels: read it with your Read tool when you need detail.",
@@ -377,9 +376,7 @@ describe("the room's sight through the bridge", () => {
     expect(ingressed[0]!.attachments).toEqual([
       { path: path.join(keyframes, `${T_PICTURE}.faces.jpg`), mime: "image/jpeg" }
     ]);
-    expect(ingressed[0]!.text).toContain(
-      `<ambient-camera at="${new Date(T_PICTURE).toISOString()}"/>`
-    );
+    expect(ingressed[0]!.text).toContain(`<ambient-camera at="${formatLocalIso(T_PICTURE)}"/>`);
     expect(logs).toContain("sight raw picture not kept, key frame without it");
   });
 

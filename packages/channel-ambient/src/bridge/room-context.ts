@@ -38,6 +38,64 @@ const INLINE_MAX_ROWS = 8;
 const INLINE_MAX_CHARS = 5_000;
 const INLINE_MAX_SPAN_MS = 3 * 60 * 60 * 1_000;
 
+/**
+ * Format an epoch timestamp as ISO-8601 in the host's local timezone (`YYYY-MM-DDTHH:MM:SS.sss±HH:MM`,
+ * or `Z` when the local offset is UTC). Keeps standard ISO-8601 parsing while letting the brain
+ * read wall-clock local time directly without converting from UTC.
+ */
+export function formatLocalIso(ms: number): string {
+  const d = new Date(ms);
+  const offsetMin = -d.getTimezoneOffset();
+  if (offsetMin === 0) return d.toISOString();
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const abs = Math.abs(offsetMin);
+  const pad = (n: number, w = 2) => String(n).padStart(w, "0");
+  return (
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
+    `T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}` +
+    `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`
+  );
+}
+
+/**
+ * Channel-injected `<ambient-*>` block at line start: if the brain misses EOS and hallucinates a
+ * next-turn protocol block in its reply, truncate cleanly before it so internal XML never reaches
+ * TTS or the room transcript. Inline mentions such as `` `<ambient-camera>` `` are unaffected.
+ */
+const LEAKED_PROTOCOL_TAG = /(?:^|\n)[ \t]*(<ambient-[a-z-]+)(?:\s|\/?>)/;
+const LEAKED_PROTOCOL_TAIL =
+  /(?:^|\n)[ \t]*<(?:$|a(?:m(?:b(?:i(?:e(?:n(?:t(?:-[a-z-]*)?)?)?)?)?)?)?$)/;
+
+export type SanitizedBrainText = {
+  text: string;
+  truncated: boolean;
+  tag: string | null;
+};
+
+/** Cut any missed-EOS `<ambient-*>` protocol block starting on its own line. */
+export function stripLeakedProtocolTags(text: string): SanitizedBrainText {
+  const m = LEAKED_PROTOCOL_TAG.exec(text);
+  if (!m) return { text, truncated: false, tag: null };
+  return {
+    text: text.slice(0, m.index).trimEnd(),
+    truncated: true,
+    tag: m[1] ?? null
+  };
+}
+
+/**
+ * Streaming-safe prefix of `raw`: truncates at a complete leaked `<ambient-*>` block, and holds
+ * back only an incomplete line-start `<ambient...` prefix at the very tail until the next chunk
+ * confirms whether it is a leaked protocol tag.
+ */
+export function safeStreamingBrainPrefix(raw: string): SanitizedBrainText {
+  const cut = stripLeakedProtocolTags(raw);
+  if (cut.truncated) return cut;
+  const tail = LEAKED_PROTOCOL_TAIL.exec(raw);
+  if (!tail) return cut;
+  return { text: raw.slice(0, tail.index), truncated: false, tag: null };
+}
+
 /** Shared XML attribute escaper for every ingress block. */
 export function escapeXmlAttribute(value: string): string {
   return value
@@ -160,8 +218,8 @@ export function buildRoomContext(input: RoomContextInput): string {
     ...(first !== null && last !== null
       ? [
           `time_span="${span(first, last)}"`,
-          `first_at="${escapeXmlAttribute(new Date(first).toISOString())}"`,
-          `last_at="${escapeXmlAttribute(new Date(last).toISOString())}"`
+          `first_at="${escapeXmlAttribute(formatLocalIso(first))}"`,
+          `last_at="${escapeXmlAttribute(formatLocalIso(last))}"`
         ]
       : []),
     'order="chronological"'
@@ -361,7 +419,7 @@ export function buildCameraBlock(input: {
   explain: boolean;
 }): string {
   const attrs = [
-    `at="${escapeXmlAttribute(new Date(input.at).toISOString())}"`,
+    `at="${escapeXmlAttribute(formatLocalIso(input.at))}"`,
     ...(input.raw ? [`raw="${escapeXmlAttribute(input.raw)}"`] : [])
   ];
   if (!input.explain) return `<ambient-camera ${attrs.join(" ")}/>`;

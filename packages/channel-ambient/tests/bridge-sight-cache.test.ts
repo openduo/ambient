@@ -28,7 +28,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { readIvf, type VideoChunk } from "@openduo/ambient-protocol";
 
-import { buildCameraBlock } from "../src/bridge/room-context";
+import { buildCameraBlock, formatLocalIso } from "../src/bridge/room-context";
 import { createSightCache, readSightCacheConfig, type SightCache } from "../src/bridge/sight-cache";
 
 const HOUR = 60 * 60 * 1000;
@@ -101,33 +101,35 @@ describe("the sight: block of the kind config", () => {
 });
 
 describe("the camera block", () => {
+  const T0_ISO = formatLocalIso(T0);
+
   /** The kind doctrine explains the block, so it is only the tag. */
   it("names the capture time and the raw picture, and nothing else", () => {
     expect(buildCameraBlock({ at: T0, raw: "/r/k/1.png", explain: false })).toBe(
-      '<ambient-camera at="2026-10-30T08:00:00.000Z" raw="/r/k/1.png"/>'
+      `<ambient-camera at="${T0_ISO}" raw="/r/k/1.png"/>`
     );
   });
 
   it("says nothing of a raw picture it does not have, and escapes paths", () => {
     expect(buildCameraBlock({ at: T0, raw: null, explain: false })).toBe(
-      '<ambient-camera at="2026-10-30T08:00:00.000Z"/>'
+      `<ambient-camera at="${T0_ISO}"/>`
     );
     expect(buildCameraBlock({ at: T0, raw: '/r/"x"/1.jpg', explain: false })).toBe(
-      '<ambient-camera at="2026-10-30T08:00:00.000Z" raw="/r/&quot;x&quot;/1.jpg"/>'
+      `<ambient-camera at="${T0_ISO}" raw="/r/&quot;x&quot;/1.jpg"/>`
     );
   });
 
   /** A doctrine from before the block cannot explain it, so the block does. */
   it("explains itself for a room whose doctrine predates it", () => {
     expect(buildCameraBlock({ at: T0, raw: "/r/k/1.png", explain: true }).split("\n")).toEqual([
-      '<ambient-camera at="2026-10-30T08:00:00.000Z" raw="/r/k/1.png">',
+      `<ambient-camera at="${T0_ISO}" raw="/r/k/1.png">`,
       "The attached picture is the room camera at that time, scaled down.",
       "Faces the cerebellum found are boxed and labelled: f<n> is an anonymous face id, and ? is a face too small or too turned to identify.",
       "raw is the same moment at full resolution, without labels: read it with your Read tool when you need detail.",
       "</ambient-camera>"
     ]);
     expect(buildCameraBlock({ at: T0, raw: null, explain: true }).split("\n")).toEqual([
-      '<ambient-camera at="2026-10-30T08:00:00.000Z">',
+      `<ambient-camera at="${T0_ISO}">`,
       "The attached picture is the room camera at that time, scaled down.",
       "Faces the cerebellum found are boxed and labelled: f<n> is an anonymous face id, and ? is a face too small or too turned to identify.",
       "</ambient-camera>"
