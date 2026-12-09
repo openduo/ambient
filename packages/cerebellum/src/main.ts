@@ -16,7 +16,7 @@ import { createSessionJudge } from "./ports/session-judge";
 import { EPOCH_SILENCE_MS } from "@openduo/ambient-protocol";
 import { OpusDecoder } from "opus-decoder";
 
-import { createMossTranscriber } from "./asr/moss";
+import { createAsrTranscriber } from "./asr/transcribe";
 import { openDiarizerStream } from "./diarize/stream";
 import { createTrackBinder, type OwnerCondition, type OwnerOperatingPoint } from "./speaker/binder";
 import { embedSegment, fetchServedModel } from "./speaker/embed";
@@ -114,11 +114,10 @@ const REQUIRED = [
       "remembers after a restart."
   ],
   [
-    "AMBIENT_MOSS_URL",
-    "Address of the ears: MOSS-TD's full `/v1/audio/transcriptions` route. **No default** — " +
-      "unset means this machine has no ears. Transcription and speaker attribution come out of " +
-      "the same call and there is **no degraded path**: a fallback returning text without " +
-      "attribution would silently drop the half the caller asked for."
+    "AMBIENT_ASR_URL",
+    "Address of the ears: full `/v1/audio/transcriptions` route (OpenAI verbose_json + word " +
+      "timestamps, reference server Cohere Transcribe 2.0). **No default** — unset means this " +
+      "machine has no ears."
   ],
   ["AMBIENT_UNDERSTAND_URL", "Address of the understander model."],
   [
@@ -216,14 +215,12 @@ export type CerebellumConfig = {
    */
   speechDetector?: { url: string; minRunMs: number; timeoutMs: number };
   maxRows: number;
-  /** MOSS-TD's `/v1/audio/transcriptions` route — the only ear. */
-  mossUrl: string;
-  /**
-   * The transcription request's `prompt`: `CEREBELLUM_ASR_PROMPT_BASE` followed by
-   * `CEREBELLUM_ASR_PROMPT_HINT`. Absent when the hint is empty, and then no prompt goes on the
-   * wire and the server uses its own default instruction.
-   */
-  mossPrompt?: string;
+  /** Ears `/v1/audio/transcriptions` route (OpenAI verbose_json + word timestamps). */
+  asrUrl: string;
+  /** Served ASR model name (`AMBIENT_ASR_MODEL`, default `cohere`). */
+  asrModel: string;
+  /** ASR language (`AMBIENT_ASR_LANGUAGE`, default `zh`; `auto` omits the `language` field). */
+  asrLanguage: string;
   diarizerUrl: string;
   understandUrl: string;
   understandModel: string;
@@ -341,31 +338,8 @@ export function readConfig(env: MainEnv): CerebellumConfig {
     );
   }
 
-  /**
-   * The ear's prompt replaces the server's default instruction, which tells the model to emit the
-   * `[start][Sxx]text[end]` rows the parser reads. A hint sent alone would drop that instruction
-   * and with it the row format, silently. So the hint must be declared (empty is a valid choice:
-   * no prompt), and a non-empty hint needs the default instruction it is appended to. Both are
-   * sent untrimmed: the base must match the server's text byte for byte. Trim only decides
-   * emptiness.
-   */
-  if (env.CEREBELLUM_ASR_PROMPT_HINT === undefined) {
-    throw new Error(
-      `cerebellum is missing required configuration CEREBELLUM_ASR_PROMPT_HINT: text appended ` +
-        `to the transcription instruction. Declare it: empty sends no prompt and the server uses ` +
-        `its default instruction; non-empty sends CEREBELLUM_ASR_PROMPT_BASE followed by it.`
-    );
-  }
-  const promptHint = env.CEREBELLUM_ASR_PROMPT_HINT;
-  const promptBase = env.CEREBELLUM_ASR_PROMPT_BASE ?? "";
-  if (promptHint.trim() && !promptBase.trim()) {
-    throw new Error(
-      `CEREBELLUM_ASR_PROMPT_HINT is set but CEREBELLUM_ASR_PROMPT_BASE is not. The prompt ` +
-        `replaces the server's default instruction, so the hint alone would drop the row format ` +
-        `the parser reads. Set CEREBELLUM_ASR_PROMPT_BASE to the server's default instruction ` +
-        `(see cere.env.example), or empty the hint.`
-    );
-  }
+  const asrModel = env.AMBIENT_ASR_MODEL?.trim() || "cohere";
+  const asrLanguage = env.AMBIENT_ASR_LANGUAGE?.trim() || "zh";
 
   const understandTimeoutMs = num("AMBIENT_UNDERSTAND_TIMEOUT_MS");
   /** A decode that outlives the silence cut would append to a dead timeline (see `silence.ts`). */
@@ -406,8 +380,9 @@ export function readConfig(env: MainEnv): CerebellumConfig {
     },
     ...(speechDetector ? { speechDetector } : {}),
     maxRows: num("CEREBELLUM_MAX_ROWS"),
-    mossUrl: env.AMBIENT_MOSS_URL!.trim(),
-    ...(promptHint.trim() ? { mossPrompt: `${promptBase}${promptHint}` } : {}),
+    asrUrl: env.AMBIENT_ASR_URL!.trim(),
+    asrModel,
+    asrLanguage,
     diarizerUrl: env.AMBIENT_DIARIZER_URL!.trim(),
     understandUrl: env.AMBIENT_UNDERSTAND_URL!.trim(),
     understandModel: env.AMBIENT_UNDERSTAND_MODEL!.trim(),
@@ -527,7 +502,13 @@ const RETIRED_KEYS: ReadonlyArray<readonly [string, string]> = [
     "anonymous per-utterance identification was deleted; CEREBELLUM_SPEAKER_OWNER_THRESHOLD " +
       "sets the owner check"
   ],
-  ["CEREBELLUM_SPEAKER_UTTERANCE_MARGIN", "anonymous per-utterance identification was deleted"]
+  ["CEREBELLUM_SPEAKER_UTTERANCE_MARGIN", "anonymous per-utterance identification was deleted"],
+  [
+    "AMBIENT_MOSS_URL",
+    "MOSS-TD was replaced by standard OpenAI word-timestamp ASR; set AMBIENT_ASR_URL"
+  ],
+  ["CEREBELLUM_ASR_PROMPT_BASE", "MOSS prompt framing was deleted with MOSS-TD"],
+  ["CEREBELLUM_ASR_PROMPT_HINT", "MOSS prompt framing was deleted with MOSS-TD"]
 ];
 
 /**
@@ -844,7 +825,11 @@ export function createPorts(
   transcribeVoiceNote: VoiceNoteTranscriber;
   sight?: ReturnType<SightRoom["connect"]>;
 } {
-  const ears = createMossTranscriber({ url: config.mossUrl, prompt: config.mossPrompt });
+  const ears = createAsrTranscriber({
+    url: config.asrUrl,
+    model: config.asrModel,
+    language: config.asrLanguage
+  });
   const library = perRoom.voiceLibraryFor(room);
   const ownerTemplate = perRoom.ownerTemplateFor(room);
   const judge = perRoom.judgeFor(room, tenant);
@@ -917,7 +902,7 @@ export function createPorts(
     resetDecode: () => {
       decode = makeRoomDecoder(room, (m, d) => log.warn("decoder", m, d));
     },
-    transcribeDiarize: (wav, audioSeconds) => ears.transcribeDiarize(wav, audioSeconds),
+    transcribe: (wav, audioSeconds) => ears.transcribe(wav, audioSeconds),
     openDiarizer: () =>
       openDiarizerStream({
         url: config.diarizerUrl,
@@ -991,7 +976,7 @@ export function createPorts(
           await decoder.ready;
           return { decode: makeDecoder(decoder), free: () => decoder.free() };
         },
-        transcribeDiarize: (wav, audioSeconds) => ears.transcribeDiarize(wav, audioSeconds),
+        transcribe: (wav, audioSeconds, call) => ears.transcribe(wav, audioSeconds, call),
         onLog: (m, d) => log.info("voice-note", m, { room, ...d })
       })
     ),

@@ -2,44 +2,9 @@
 // SPDX-License-Identifier: FSL-1.1-Apache-2.0
 
 /**
- * ASR hard-failure deadline, not an expected latency. Expiry throws because no fallback preserves
- * both transcription and speaker attribution.
+ * ASR hard-failure deadline, not an expected latency. Expiry throws because no fallback exists.
  */
 export const ASR_TIMEOUT_MS = 15000;
-
-/**
- * **Output cap for one transcription, in tokens. This exists because MOSS-TD loops.**
- *
- * On some real segments the model emits speaker rows forever — empty-text rows with mechanically
- * advancing timestamps (`[1.00][S01][1.00][1.00][S01][1.00]…`), or one row whose text repeats —
- * and decodes until the server's own ceiling. Measured on the GPU serving host: **8.86–8.92 s per
- * call, 19 times in one morning**, reproduced 4/4 by replaying the dumped segments. The segment is then
- * discarded anyway (the rows fail this module's hygiene rules), so the entire wait is dead loss —
- * and because segments are processed serially to keep the timeline in speech order
- * (`ports/segment-perception.ts`), it is dead loss the NEXT speaker waits through. That is what
- * "raw audio takes ten seconds to become text, and only after the room has answered" was.
- *
- * Derivation, over all 652 segments dumped from one morning in both rooms:
- *
- * | population | output |
- * | --- | --- |
- * | longest legitimate transcription | **304 chars** (16 rows, and a 15 s segment tops out at 276) |
- * | shortest degenerate run | **5137 chars** |
- *
- * A 17× gap with nothing in it. Measured ratio for this markup — a 64-token cap returned 73 chars —
- * puts 304 chars at ~267 tokens, so **512 gives 1.9× headroom over the longest real transcription
- * and still cuts a looping call to about a second**. The audio side is bounded independently: the
- * capture fuse closes a segment at 15 s, so no segment can legitimately need more.
- *
- * **Truncation must not be silent, and is not**: a cut response ends mid-row, that row fails the
- * grammar, and it lands in `residueBytes` on the drop log — the instrument that already exists for
- * "the ears spoke and we could not read them".
- *
- * The parameter name is load-bearing: this server honours `max_completion_tokens` and **ignores
- * `max_tokens`** (probed — the same clip returned in 0.108 s under the former and ran the full
- * 8.85 s under the latter).
- */
-export const ASR_MAX_COMPLETION_TOKENS = 512;
 
 /** 16 kHz is the ASR input format, not a tunable preference. */
 export const CAPTURE_RATE = 16000;

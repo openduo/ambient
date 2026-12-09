@@ -4,7 +4,7 @@ Two kinds of directory live here, and the difference matters:
 
 - `cerebellum/` is **this repository's own service**: its control script and env template. It is
   not replaceable; it is what the rest of this tree exists to feed.
-- `moss-td/`, `moss-cpp/`, `diarizer/`, `speaker-embed/`, `understander/`, `drama3/`, `audio8/` and `tts-gateway/` are **reference deployments of the upstream
+- `cohere-asr2/`, `diarizer/`, `speaker-embed/`, `understander/`, `drama3/`, `audio8/` and `tts-gateway/` are **reference deployments of the upstream
   services the cerebellum calls**. They record how one GPU machine ran them: model, framework,
   flags, resources, and the reasons. None of that is a requirement. A participant may host the same
   models differently, host other models, or use a third-party API, as long as what the cerebellum
@@ -18,8 +18,7 @@ behind its settings.
 
 | service                                                                | port                       | env the cerebellum reads                                          | GPU memory                    | disk                                                                         | weights                                                  |
 | ---------------------------------------------------------------------- | -------------------------- | ----------------------------------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------- |
-| [`moss-td`](moss-td) - ears                                            | 30180                      | `AMBIENT_MOSS_URL`                                                | ~5.7 GB                       | ~15 GB + a shared uv cache (~13 GB, reclaimable)                             | ModelScope `openmoss/MOSS-Transcribe-Diarize`, 1.8 GB    |
-| [`moss-cpp`](moss-cpp) - ears, alternative                             | 30181                      | `AMBIENT_MOSS_URL`                                                | ~1.5 GB                       | ~1.3 GB                                                                      | ModelScope `mudler/moss-transcribe.cpp-gguf`, 987 MB     |
+| [`cohere-asr2`](cohere-asr2) - ears                                    | 30185                      | `AMBIENT_ASR_URL` (`AMBIENT_ASR_MODEL`, `AMBIENT_ASR_LANGUAGE`)   | ~12.8–20.2 GiB                | 4.02 GiB weights + vLLM container image                                      | `CohereLabs/cohere-transcribe-2.0-vllm`, 4.02 GiB        |
 | [`diarizer`](diarizer) - speaker tracks                                | 30182                      | `AMBIENT_DIARIZER_URL`                                            | ~0.65 GB                      | ~0.7 GB                                                                      | ModelScope `mudler/parakeet-cpp-gguf`, 201 MB            |
 | [`speaker-embed`](speaker-embed) - voiceprint                          | 30076                      | `AMBIENT_SPEAKER_URL`                                             | ~0.65 GB on CUDA, none on CPU | ~0.7 GB                                                                      | HuggingFace `csukuangfj/speaker-embedding-models`, 27 MB |
 | [`understander`](understander) - judge                                 | 30080                      | `AMBIENT_UNDERSTAND_URL`, `AMBIENT_UNDERSTAND_MODEL`              | ~51 GB on each of two cards   | 29 GB weights + 3.6 GB drafter (optional arm) + container image (unmeasured) | ModelScope / HuggingFace `Qwen/Qwen3.8-27B-FP8`          |
@@ -48,7 +47,7 @@ data-centre card they call ample.
 
 |                | **constrained** - one card, other tenants on it                                           | **ample** - room for the reference judge                                          |
 | -------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| ears           | [`moss-cpp`](moss-cpp), ~1.5 GB                                                           | [`moss-td`](moss-td), ~5.7 GB                                                     |
+| ears           | [`cohere-asr2`](cohere-asr2) (or any OpenAI word-timestamp ASR), ~12.8 GiB                | [`cohere-asr2`](cohere-asr2), ~20.2 GiB                                           |
 | diarizer       | [`diarizer`](diarizer), ~0.65 GB                                                          | [`diarizer`](diarizer), ~0.65 GB                                                  |
 | voiceprint     | [`speaker-embed`](speaker-embed) `SPK_DEVICE=cpu`, no GPU                                 | [`speaker-embed`](speaker-embed), ~0.7 GB on CUDA                                 |
 | voice presence | in-process, CPU                                                                           | in-process, CPU                                                                   |
@@ -66,13 +65,13 @@ Read with `nvidia-smi` against running services, not derived from weight sizes:
 
 | profile     | leg                               |   resident |
 | ----------- | --------------------------------- | ---------: |
-| constrained | ears (`moss-cpp`)                 |     1.5 GB |
+| constrained | ears (`cohere-asr2`, util 0.15)   |    12.8 GB |
 |             | diarizer                          |    0.65 GB |
 |             | voiceprint (CPU provider)         |          0 |
 |             | judge (2B-class, Q4, ctx 10k)     |     2.3 GB |
 |             | judge, if the ternary 27B instead |     6.8 GB |
 |             | **total, one card**               | **4.5 GB** |
-| ample       | ears (`moss-td`)                  |     5.7 GB |
+| ample       | ears (`cohere-asr2`, util 0.25)   |    20.2 GB |
 |             | diarizer                          |     0.8 GB |
 |             | voiceprint (CUDA provider)        |     0.7 GB |
 |             | judge, card 1                     |      51 GB |
@@ -138,10 +137,10 @@ measures it for the reference checkpoint only.
 
 ## Bring-up order
 
-1. **Ears** - pick one implementation. `moss-td/install.sh` is the slowest install here: a 13 GB
-   virtualenv and a pinned wheel index. `moss-cpp/install.sh` is a source build plus a 987 MB
-   GGUF. Then `service_ctl.sh start` in whichever you chose. Both answer the same route; only one
-   of them is the value of `AMBIENT_MOSS_URL`.
+1. **Ears** (`cohere-asr2/install.sh`, then `service_ctl.sh start`). Pulls the Cohere Transcribe 2.0
+   vLLM image and downloads the 4.02 GiB Apache-2.0 weights. Answers `/v1/audio/transcriptions` on
+   port 30185 (`AMBIENT_ASR_URL`). Any OpenAI-compatible ASR server supporting `verbose_json` +
+   word timestamps drops in here.
 2. **Diarizer** (`diarizer/install.sh`, then `service_ctl.sh start`). The same on both profiles:
    a source build plus a 201 MB GGUF, ~0.65 GB on whichever card has room.
 3. **Voiceprint** (`speaker-embed/install.sh`, then `service_ctl.sh start`). On a machine with no
@@ -172,22 +171,16 @@ NVIDIA container runtime is needed only for the ample profile's judge, which is
 the one leg that runs in a container.
 
 On the **ample** profile the judge dominates: tensor parallel 2 across two cards
-at roughly 51 GB each, with the ears (~5.7 GB) and the voiceprint service
-(~0.7 GB) on a third card or sharing the judge's cards where those have headroom.
+at roughly 51 GB each, with the ears (`cohere-asr2`, ~20.2 GB at util 0.25) and the voiceprint
+service (~0.7 GB) on a third card or sharing cards with headroom.
 Each service pins its own card by index, so placement is a decision you make, not
-one the scripts make for you. Disk is roughly 45 GB for the four services plus the
-container image and the reclaimable uv cache, so plan for about 100 GB free.
-`moss-td`'s pinned wheels target a CUDA 12.8 driver (570.x) and the judge's image
-is CUDA 13 based; both ran side by side on one driver version, and that is the
-only combination these notes can vouch for, so check yours against both before
-installing.
+one the scripts make for you. Disk is roughly 45 GB for the four services plus container images,
+so plan for about 100 GB free.
 
-On the **constrained** profile the whole set is about 4.5 GB of VRAM and under 6 GB
-of disk for the two model services, plus whatever the judge checkpoint weighs.
-There is no container, no vLLM and no pinned wheel index: the ears are one GGUF
-behind a ggml build, the voiceprint service runs on its CPU provider, and the
-judge is a `llama.cpp` server. That is the configuration `moss-cpp/README.md`
-measures end to end on a single 24 GB card.
+On a **smaller single card**, lower `COHERE_ASR2_GPU_MEM_UTIL` to `0.15` (~12.8 GB resident) or
+point `AMBIENT_ASR_URL` at any lighter OpenAI-compatible `/v1/audio/transcriptions` server that
+returns `verbose_json` word timestamps, run `speaker-embed` with `SPK_DEVICE=cpu`, and serve the
+judge via `llama.cpp`.
 
 On the constrained profile as measured, the mouth is the one cloud leg: realtime speech synthesis
 from a cloud endpoint with a user-provided API key. Listening, transcription, voiceprints and

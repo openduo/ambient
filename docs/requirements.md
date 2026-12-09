@@ -66,15 +66,15 @@ cerebellum's own `node_modules` size are unmeasured.
 The GPU budget, read with `nvidia-smi` against running services rather than derived from weight
 sizes:
 
-| leg                 | constrained                       | ample                                 |
-| ------------------- | --------------------------------- | ------------------------------------- |
-| ears                | 1.5 GB (`moss-cpp`)               | 5.7 GB (`moss-td`)                    |
-| diarizer            | 0.65 GB                           | 0.5-0.8 GB                            |
-| voiceprint          | none (CPU provider)               | 0.7 GB                                |
-| voice presence      | none (CPU, in the cerebellum)     | none                                  |
-| judge               | 2.3 GB (2 B-class GGUF, ctx 10 k) | 51 GB on each of two cards, as served |
-| cerebellum, channel | none (Node, CPU)                  | none                                  |
-| **total**           | **~4.5 GB on one card**           | **~108 GB as deployed**               |
+| leg                 | constrained                        | ample                                 |
+| ------------------- | ---------------------------------- | ------------------------------------- |
+| ears                | 12.8 GB (`cohere-asr2`, util 0.15) | 20.2 GB (`cohere-asr2`, util 0.25)    |
+| diarizer            | 0.65 GB                            | 0.5-0.8 GB                            |
+| voiceprint          | none (CPU provider)                | 0.7 GB                                |
+| voice presence      | none (CPU, in the cerebellum)      | none                                  |
+| judge               | 2.3 GB (2 B-class GGUF, ctx 10 k)  | 51 GB on each of two cards, as served |
+| cerebellum, channel | none (Node, CPU)                   | none                                  |
+| **total**           | **~4.5 GB on one card**            | **~108 GB as deployed**               |
 
 **Only the left column is a minimum.** It was measured on a card that already had other tenants, so
 it is what the stack actually claims. A card with less than roughly 6 GB free is where it stops
@@ -93,10 +93,10 @@ remains when the judge is a hosted API or another host on the network, which the
 by configuration alone.
 
 GPU placement is a decision you make, not one the scripts make. Each service pins its own card by
-index (`MOSS_TD_GPU`, `MOSS_CPP_GPU`, `DIARIZER_GPU`, `SPK_GPU`, `UNDERSTANDER_GPUS`). The ears and the voiceprint
+index (`COHERE_ASR2_GPU`, `DIARIZER_GPU`, `SPK_GPU`, `UNDERSTANDER_GPUS`). The ears and the voiceprint
 service can sit on a third card or share the understander's cards when those have headroom. Pin the
-ears deliberately when they are `moss-td`: vLLM reserves its KV cache up front and never returns it
-while the process lives, so a second service on the same card sizes itself against a reservation
+ears deliberately: vLLM reserves its KV cache up front and never returns it
+while the container lives, so a second service on the same card sizes itself against a reservation
 that will not shrink.
 
 ## Minimum viable versus the reference deployment

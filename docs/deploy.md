@@ -11,7 +11,7 @@ assumes one machine carrying both, which is the co-hosted shape this tree suppor
 
 Paths below use `/opt/ambient/<service>`, which is a convention of this document and nothing else.
 The reference implementations for the ears, voiceprint service and cerebellum each take their
-install root from one variable — `MOSS_TD_ROOT`, `SPK_ROOT` and `CEREBELLUM_ROOT` — so moving one
+install root from one variable — `COHERE_ASR2_ROOT`, `SPK_ROOT` and `CEREBELLUM_ROOT` — so moving one
 means setting it. The understander has no single root: it mounts the weights from
 `UNDERSTANDER_MODEL_HOST` and the optional drafter from `UNDERSTANDER_DRAFT_HOST`.
 
@@ -37,7 +37,7 @@ nvidia-smi --query-gpu=driver_version --format=csv,noheader
 command -v docker python3 node pnpm cmake nvcc
 python3 -V; node -v; pnpm -v
 df -h /opt
-for p in 30076 30077 30080 30180 30181 38090; do
+for p in 30076 30077 30080 30182 30185 38090; do
   printf '%s ' "$p"; (ss -ltn "sport = :$p" | tail -n +2 | grep -q . && echo busy) || echo free
 done
 ```
@@ -77,7 +77,7 @@ Work down this list and stop at the first line that matches.
 
 |                      | constrained                                                           | ample                                                                   |
 | -------------------- | --------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| ears (step 3a)       | `moss-cpp`, 1.5 GB                                                    | `moss-td`, 5.7 GB                                                       |
+| ears (step 3a)       | `cohere-asr2` (util 0.15), ~12.8 GB                                   | `cohere-asr2` (util 0.25), ~20.2 GB                                     |
 | diarizer (step 3d)   | `diarizer`, 0.65 GB                                                   | `diarizer`, 0.65 GB                                                     |
 | voiceprint (step 3b) | `SPK_DEVICE=cpu`, no GPU                                              | CUDA provider, 0.7 GB                                                   |
 | judge (step 3c)      | a GGUF under `llama.cpp`, 2.3 to 17 GB by choice                      | `understander`, 29 GB of weights plus a static pool you size            |
@@ -655,40 +655,21 @@ silently downstream rather than loudly at boot. That is exactly why each one is 
 
 ### 3a. Ears
 
-**Ample profile:**
-
 ```bash
-cd <checkout>/services/moss-td
-MOSS_TD_ROOT=/opt/ambient/moss-td ./install.sh
-MOSS_TD_ROOT=/opt/ambient/moss-td ./service_ctl.sh start
-MOSS_TD_ROOT=/opt/ambient/moss-td ./service_ctl.sh verify
-./smoke.sh path/to/16k-mono.wav
+cd <checkout>/services/cohere-asr2
+COHERE_ASR2_ROOT=/opt/ambient/cohere-asr2 ./install.sh
+COHERE_ASR2_ROOT=/opt/ambient/cohere-asr2 ./service_ctl.sh start
+COHERE_ASR2_ROOT=/opt/ambient/cohere-asr2 ./service_ctl.sh verify
+./smoke.sh path/to/16k-mono.wav zh
 ```
 
-**Constrained profile**, the same model through a ggml runtime, ~1.5 GB of VRAM and no Python
-inference stack:
-
-```bash
-cd <checkout>/services/moss-cpp
-MOSS_CPP_ROOT=/opt/ambient/moss-cpp ./install.sh
-MOSS_CPP_ROOT=/opt/ambient/moss-cpp ./service_ctl.sh start
-MOSS_CPP_ROOT=/opt/ambient/moss-cpp ./service_ctl.sh verify
-./smoke.sh path/to/16k-mono.wav
-```
-
-It installs by building the upstream library from a pinned commit against the card's own
-architecture, so it needs cmake and a C++17 compiler; `install.sh` finishes by transcribing the
-upstream fixture and asserting the decode ran on the GPU. It answers the same route on port 30181,
-and it is 4-9x slower per request than the vLLM deployment - `services/moss-cpp/README.md` carries
-the stage breakdown. Only one of the two is ever the value of `AMBIENT_MOSS_URL`.
-
-`install.sh` is idempotent: each step is skipped when its result is already on disk, so a re-run
-after a partial failure resumes. It is the slowest step in this runbook, a 13 GB virtualenv against
-a pinned wheel index. `start` blocks until `/health` returns 200, about 90 seconds cold. `verify`
-is a `GET /v1/models`. The smoke script needs a 16 kHz mono s16le WAV, because the service does not
-resample, and it prints the raw row string the cerebellum's parser consumes.
-
-Set `MOSS_TD_GPU` to pin the card. Never kill this service by port.
+`install.sh` downloads the 4.02 GiB Apache-2.0 `CohereLabs/cohere-transcribe-2.0-vllm` weights and
+pulls the vLLM image (`vllm/vllm-openai:cohere-asr-v2`). `start` blocks until `/health` returns 200
+(~50 seconds cold). `verify` is `GET /v1/models`. `smoke.sh` posts a 16 kHz mono s16le WAV with
+`language=zh`, `response_format=verbose_json`, and `timestamp_granularities[]=word` and prints the
+JSON response. Set `COHERE_ASR2_GPU` to pin the card (and `COHERE_ASR2_GPU_MEM_UTIL=0.15` on a
+smaller card). Any standard OpenAI-compatible `/v1/audio/transcriptions` server supporting word
+timestamps can replace it behind `AMBIENT_ASR_URL`.
 
 ### 3b. Voiceprint
 
@@ -817,8 +798,8 @@ required set is every key in the Listener, Voice presence and Upstream sections 
 pair, plus `TTS_REALTIME_URL`, `TTS_MODEL` and `TTS_VOICE` from the Mouth section. None of them has
 a default. `CEREBELLUM_TLS_CERT` and `CEREBELLUM_TLS_KEY` are optional as a pair, covered in 4a.
 `DASHSCOPE_API_KEY` is not on the required list because it may equally come from the duoduo dotenv
-file or the workspace config. `CEREBELLUM_ASR_PROMPT_HINT` must be present but may be empty;
-`CEREBELLUM_ASR_PROMPT_BASE` is required only when the hint is not empty. Fill in, at minimum:
+file or the workspace config. `AMBIENT_ASR_MODEL` (default `cohere`) and `AMBIENT_ASR_LANGUAGE`
+(default `zh`) are optional. Fill in, at minimum:
 
 - `CEREBELLUM_HOST`: one concrete address. Wildcard spellings are refused, because this socket
   carries continuous room audio.
@@ -827,18 +808,16 @@ file or the workspace config. `CEREBELLUM_ASR_PROMPT_HINT` must be present but m
 - `CEREBELLUM_SILERO_MODEL`: the absolute path to `packages/cerebellum/artifacts/silero-vad.onnx`,
   which this repository ships. Its SHA-256 is verified on every load and a mismatch is fatal.
   Nothing is downloaded at runtime.
-- The four upstream addresses, each a **full route**, not a base URL: `AMBIENT_MOSS_URL`,
+- The four upstream addresses, each a **full route**, not a base URL: `AMBIENT_ASR_URL`,
   `AMBIENT_DIARIZER_URL` (a `ws://` route), `AMBIENT_SPEAKER_URL`, `AMBIENT_UNDERSTAND_URL`, plus `AMBIENT_UNDERSTAND_MODEL` spelled exactly
   as the understander serves it, and `AMBIENT_UNDERSTAND_TIMEOUT_MS`, the judge deadline derived
   from that model's worst completed call (`cere.env.example` shows the derivation). `AMBIENT_UNDERSTAND_API_KEY` is optional and goes out as a Bearer
   header; it is what points the judge at a hosted OpenAI-compatible API instead of the reference
   container. What each upstream must accept and return is in
   [service-contracts.md](service-contracts.md).
-- `CEREBELLUM_ASR_PROMPT_HINT` and `CEREBELLUM_ASR_PROMPT_BASE`: text appended to the ear's
-  instruction, and that instruction itself. The server replaces its default instruction with any
-  prompt, so the base must be the server's default, byte for byte; `cere.env.example` says where
-  it comes from. An empty hint sends no prompt. An existing `cere.env` needs the hint line before
-  the upgraded cerebellum starts.
+- `AMBIENT_ASR_LANGUAGE` (optional, default `zh`) and `AMBIENT_ASR_MODEL` (optional, default
+  `cohere`): sent to `/v1/audio/transcriptions`. On Cohere Transcribe 2.0, `zh` (or `ja`) enables
+  80 ms per-character word timestamps; set `auto` to omit `language`.
 - `CEREBELLUM_DATA_DIR`: without it every restart re-assigns "whoever speaks first is number one",
   and that new number blind-overwrites the stored identity.
 - `TTS_REALTIME_URL`, `TTS_MODEL`, `TTS_VOICE` and `DASHSCOPE_API_KEY`. The first three are one
@@ -1020,7 +999,7 @@ Then speak the wake word into the room and watch the page's timeline.
 
 | component    | stop                                         | restart           | note                                                                                                                                 |
 | ------------ | -------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| ears         | `services/moss-td/service_ctl.sh stop`       | `... restart`     | attribution is by this install's own `vllm` binary path                                                                              |
+| ears         | `services/cohere-asr2/service_ctl.sh stop`   | `... restart`     | removes and recreates the `cohere-asr2` container (~50 s cold warmup)                                                                |
 | diarizer     | `services/diarizer/service_ctl.sh stop`      | `... restart`     | ends every stream; the cerebellum opens new ones at the next segment, and each voice is `V?` again until its track has 30 s of audio |
 | voiceprint   | `services/speaker-embed/service_ctl.sh stop` | `... restart`     | stateless; restartable at any moment                                                                                                 |
 | understander | `services/understander/service_ctl.sh stop`  | `... restart`     | removes and recreates the container; expect the seven-minute warmup again                                                            |
@@ -1198,9 +1177,9 @@ From the control script, before it starts anything.
 
 | line                                                                                        | what it means                                                                                                        |
 | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `MOSS transcription failed — HTTP <code>: ...`                                              | the ears answered badly, or not at all. Check `service_ctl.sh status` and `verify` on the ears.                      |
-| `MOSS transcription failed — ... aborted`                                                   | the ears exceeded the caller's hard deadline. A looping decode looks like this; check the ears' own log.             |
-| ``moss 200 without a string `text` field: ...``                                             | the ears answered 200 in a shape the parser cannot read. Usually a `response_format` other than `json`.              |
+| `ASR transcription failed — HTTP <code>: ...`                                               | the ears answered badly, or not at all. Check `service_ctl.sh status` and `verify` on the ears.                      |
+| `ASR transcription failed — ... aborted`                                                    | the ears exceeded the caller's hard deadline (`ASR_TIMEOUT_MS`). Check the ears' container log.                      |
+| ``asr 200 without a string `text` field: ...``                                              | the ears answered 200 in a shape the client cannot read. Check the endpoint serves `/v1/audio/transcriptions`.       |
 | `no DashScope credential — this machine has no mouth`                                       | no key in the environment, the duoduo dotenv file, or the workspace config. The room still hears and judges.         |
 | `realtime handshake failed <n> times: ...`                                                  | every attempt to open the speech socket failed. Wrong key, wrong endpoint, or no outbound network.                   |
 | `realtime open timed out (no open event in <n>ms)`                                          | the endpoint accepted the TCP connection and then said nothing.                                                      |

@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
-import type { MossResult, MossRow, MossSpan } from "../src/asr/moss";
+import type { AsrResult, AsrWord } from "../src/asr/transcribe";
 import {
   createSileroDetector,
   measureVoicedRun,
@@ -60,12 +60,12 @@ it("logs ASR timing and attribution without transcript payloads", async () => {
     uttId: "u1",
     latencyMs: 7,
     audioSeconds: SEG_SECONDS,
+    words: 1,
     rows: 1,
-    locals: 1,
     farEnd: false
   });
   const speaker = d.logs.find((entry) => entry.message === "speaker")?.detail;
-  expect(speaker).toMatchObject({ local: "S01", track: 0, overlapS: 3, status: "bound" });
+  expect(speaker).toMatchObject({ track: 0, overlapS: 3, status: "bound" });
   expect(speaker).not.toHaveProperty("text");
 });
 
@@ -79,7 +79,7 @@ it("reports queue delay from a monotonic clock without acoustic timestamp subtra
     });
     let calls = 0;
     const d = makeDeps({
-      transcribeDiarize: async () => {
+      transcribe: async () => {
         if (++calls === 1) await first;
         return heardOf([]);
       }
@@ -123,11 +123,18 @@ it("admits a complete ASR segment before an idle judge builds its first request"
   const d = makeDeps({ judge });
   d.setHeard(
     heardOf([
-      { t0: 0, t1: 1, local: "S01", text: "多多帮我查一下" },
-      { t0: 1, t1: 2, local: "S01", text: "明天北京天气" }
+      { t0: 0, t1: 1, text: "多多帮我查一下" },
+      { t0: 1.5, t1: 2.5, text: "明天北京天气" }
     ])
   );
-  await processSegment(d.deps, () => c.ctx, SEG);
+  const twoTracks = tracksOf(
+    [
+      { speaker: 0, start: 0, end: 1.2 },
+      { speaker: 1, start: 1.4, end: 3 }
+    ],
+    { 0: "V1", 1: "V2" }
+  );
+  await processSegment(d.deps, () => c.ctx, { ...SEG, tracks: twoTracks });
   await vi.waitFor(() => expect(c.actions).toHaveLength(2));
   expect(requests).toHaveLength(1);
   expect(requests[0]?.messages.at(-1)?.content).toContain("明天北京天气");
@@ -176,18 +183,15 @@ function scriptedDetector(): VoiceDetector {
  * so direct `processSegment` cells do not mock it.
  */
 
-/** One local per distinct label, with that label's row spans, as the MOSS client builds them. */
-function heardOf(rows: MossRow[]): MossResult {
-  const spans = new Map<string, MossSpan[]>();
-  for (const r of rows) {
-    const got = spans.get(r.local);
-    if (got) got.push([r.t0, r.t1]);
-    else spans.set(r.local, [[r.t0, r.t1]]);
-  }
+type TestSpan = { t0: number; t1: number; text: string; local?: string };
+
+/** Build an `AsrResult` from timed word spans for orchestration tests. */
+function heardOf(rows: readonly TestSpan[]): AsrResult {
+  const text = rows.map((r) => r.text).join("");
+  const words: AsrWord[] = rows.map((r) => ({ word: r.text, t0: r.t0, t1: r.t1 }));
   return {
-    rows,
-    locals: [...spans].map(([local, s]) => ({ local, spans: s })),
-    residueBytes: 0,
+    text,
+    words,
     latencyMs: 7
   };
 }
@@ -276,13 +280,13 @@ function makeDeps(overrides: Partial<SegmentPerceptionDeps> = {}) {
   const playbacks: Array<{ speechId: string; ms: number }> = [];
   const interruptions: string[] = [];
   /** Default spans clear the identity evidence floor. */
-  let heard: MossResult = heardOf([{ t0: 0, t1: SEG_SECONDS, local: "S01", text: "帮我查电话" }]);
+  let heard: AsrResult = heardOf([{ t0: 0, t1: SEG_SECONDS, local: "S01", text: "帮我查电话" }]);
   let asrError: Error | null = null;
   let n = 0;
 
   const deps: SegmentPerceptionDeps = {
     decode: (p) => Buffer.from(p),
-    transcribeDiarize: async () => {
+    transcribe: async () => {
       if (asrError) throw asrError;
       return heard;
     },
@@ -358,7 +362,7 @@ function makeDeps(overrides: Partial<SegmentPerceptionDeps> = {}) {
     setAsr: (t: string) => {
       heard = t.trim() ? heardOf([{ t0: 0, t1: SEG_SECONDS, local: "S01", text: t }]) : heardOf([]);
     },
-    setHeard: (next: MossResult) => {
+    setHeard: (next: AsrResult) => {
       heard = next;
     },
     failAsr: (e: Error | null) => {
@@ -478,13 +482,10 @@ describe("an empty-text segment stops before attribution", () => {
     expect(c.actions).toHaveLength(0);
   });
 
-  /**
-   * Degenerate rows take the same empty branch. `residueBytes` distinguishes unreadable output from
-   * a quiet room; one noise clip produced 341 empty-text rows before collapsing to zero usable rows.
-   */
-  it("degenerate output (zero rows plus residue) takes the same path, and the residue is logged", async () => {
+  /** Whitespace-only ASR output takes the same empty branch and logs the segment drop. */
+  it("whitespace-only ASR output takes the empty branch and logs the segment drop", async () => {
     const d = makeDeps();
-    d.setHeard({ rows: [], locals: [], residueBytes: 812, latencyMs: 40 });
+    d.setHeard({ text: "   ", words: [], latencyMs: 40 });
     const c = makeCtx();
     d.deps.judge.open(c.ctx.events, IDLE_SIGNALS);
     await processSegment(d.deps, () => c.ctx, SEG);
@@ -492,7 +493,7 @@ describe("an empty-text segment stops before attribution", () => {
     expect(d.attributions()).toEqual([]);
     expect(c.actions).toHaveLength(0);
     const dropped = d.logs.find((l) => l.message === "asr empty, segment dropped");
-    expect(dropped?.detail?.residueBytes).toBe(812);
+    expect(dropped?.detail).toMatchObject({ uttId: SEG.uttId });
   });
 });
 
@@ -511,7 +512,7 @@ describe("the voiced-run gate decides after the ear, before any row", () => {
   it("short run, no exception ⇒ the ear is asked, then no row, no judgment, one numbers-only line", async () => {
     let asrCalls = 0;
     const d = makeDeps({
-      transcribeDiarize: async () => {
+      transcribe: async () => {
         asrCalls += 1;
         return heardOf([{ t0: 0, t1: 1, local: "S01", text: "幻听" }]);
       }
@@ -647,7 +648,7 @@ describe("the voiced-run gate decides after the ear, before any row", () => {
     });
     const started: string[] = [];
     const d = makeDeps({
-      transcribeDiarize: async () => {
+      transcribe: async () => {
         started.push("ear");
         await earHeld;
         return heardOf([{ t0: 0, t1: SEG_SECONDS, local: "S01", text: "帮我查电话" }]);
@@ -736,7 +737,7 @@ describe("the voiced-run gate decides after the ear, before any row", () => {
         let calls = 0;
         const d = makeDeps({
           voice,
-          transcribeDiarize: async () => {
+          transcribe: async () => {
             calls += 1;
             if (calls === 1) {
               if (first === "failed") throw new Error("ear down");
@@ -784,7 +785,7 @@ describe("the voiced-run gate decides after the ear, before any row", () => {
           revision: "broken-run@test"
         };
       },
-      transcribeDiarize: async () => {
+      transcribe: async () => {
         asrCalls += 1;
         return heardOf([{ t0: 0, t1: 1, local: "S01", text: "幻听" }]);
       }
@@ -821,7 +822,7 @@ describe("the voiced-run gate decides after the ear, before any row", () => {
         if (built === 1) return scriptedDetector();
         throw new Error("artifact gone");
       },
-      transcribeDiarize: async () => {
+      transcribe: async () => {
         asrCalls += 1;
         return heardOf([{ t0: 0, t1: 1, local: "S01", text: "帮我查电话" }]);
       }
@@ -959,9 +960,9 @@ describe("concurrency and degradation", () => {
 
   /** Attribution reads MOSS's rows, so it cannot start before they exist. */
   it("attribution does not start until ASR returns", async () => {
-    const gate: { release?: (v: MossResult) => void } = {};
+    const gate: { release?: (v: AsrResult) => void } = {};
     const d = makeDeps({
-      transcribeDiarize: () => new Promise((r) => (gate.release = r))
+      transcribe: () => new Promise((r) => (gate.release = r))
     });
     const c = makeCtx();
     d.deps.judge.open(c.ctx.events, IDLE_SIGNALS);
@@ -1205,7 +1206,7 @@ describe("segmenter wiring uses the real module", () => {
   it("real voice ⇒ speech_start fires, and the segment reaches ASR as a valid wav", async () => {
     const seen: Buffer[] = [];
     const d = makeDeps({
-      transcribeDiarize: async (wav) => {
+      transcribe: async (wav) => {
         seen.push(wav);
         return heardOf([]); // Reaching transcription is enough; content does not matter.
       }
@@ -1332,9 +1333,9 @@ describe("invalidating a partial utterance (production path)", () => {
    */
   it("★ the four segment outcomes spend different work and stay distinguishable", async () => {
     let transcribeCalls = 0;
-    let heard: MossResult = heardOf([]);
+    let heard: AsrResult = heardOf([]);
     const d = makeDeps({
-      transcribeDiarize: async () => {
+      transcribe: async () => {
         transcribeCalls += 1;
         return heard;
       }
@@ -1414,7 +1415,7 @@ describe("segment processing order and failure isolation (production path)", () 
     const gate: { release?: () => void } = {};
     let call = 0;
     const d = makeDeps({
-      transcribeDiarize: async () => {
+      transcribe: async () => {
         call += 1;
         if (call === 1) {
           await new Promise<void>((r) => (gate.release = r));
@@ -1618,7 +1619,7 @@ describe("open() really connects the judge port, rather than the test connecting
     /** The true duration of the audio handed to the ear — the span the two frames must bracket. */
     let heardSeconds = 0;
     const d = makeDeps({
-      transcribeDiarize: async (_wav, audioSeconds) => {
+      transcribe: async (_wav, audioSeconds) => {
         heardSeconds = audioSeconds;
         return heardOf([{ t0: 0, t1: SEG_SECONDS, local: "S01", text: "帮我查电话" }]);
       }
@@ -1674,7 +1675,7 @@ describe("open() really connects the judge port, rather than the test connecting
   it("★ a segment sealed before a live re-open reports into the new epoch, not the retired one", async () => {
     const gate: { release?: () => void } = {};
     const d = makeDeps({
-      transcribeDiarize: async () => {
+      transcribe: async () => {
         await new Promise<void>((r) => (gate.release = r));
         return heardOf([{ t0: 0, t1: SEG_SECONDS, local: "S01", text: "帮我查电话" }]);
       }
@@ -1722,7 +1723,7 @@ describe("voice trace reports what passed and what is still waiting", () => {
     const gate: { release?: () => void } = {};
     const d = makeDeps({
       now: () => clock,
-      transcribeDiarize: async () => {
+      transcribe: async () => {
         await new Promise<void>((r) => (gate.release = r));
         return heardOf([{ t0: 0, t1: SEG_SECONDS, local: "S01", text: "帮我查电话" }]);
       }
@@ -1970,13 +1971,13 @@ describe("playback-overlap audio never reaches the binder", () => {
 });
 
 /**
- * Attribution: each MOSS local takes the diarizer track it overlaps, one-to-one, and is labelled
- * with the voice that track is bound to.
+ * Attribution: ASR words map directly onto the streaming diarizer's tracks, and each distinct
+ * track is labelled with the voice it is bound to.
  */
-describe("one segment with multiple voices: one track and number per local", () => {
-  const TWO_SPEAKERS: MossRow[] = [
-    { t0: 0, t1: 1.4, local: "S01", text: "他叫多多，他跟多多一个名。" },
-    { t0: 1.6, t1: 3, local: "S02", text: "多多，我想知道兔子是长怎么样的。" }
+describe("one segment with multiple voices: direct word-to-track attribution", () => {
+  const TWO_SPEAKERS: TestSpan[] = [
+    { t0: 0, t1: 1.4, text: "他叫多多，他跟多多一个名。" },
+    { t0: 1.6, t1: 3, text: "多多，我想知道兔子是长怎么样的。" }
   ];
   const TWO_TRACKS = tracksOf(
     [
@@ -1988,7 +1989,7 @@ describe("one segment with multiple voices: one track and number per local", () 
 
   /** Each voice needs its own row because joining under the first speaker misattributes later text. */
   it("★ two voices in one segment ⇒ two rows, own speaker each, texts never mixed", async () => {
-    const d = makeDeps({ transcribeDiarize: async () => heardOf(TWO_SPEAKERS) });
+    const d = makeDeps({ transcribe: async () => heardOf(TWO_SPEAKERS) });
     const c = makeCtx();
     d.deps.judge.open(c.ctx.events, IDLE_SIGNALS);
     await processSegment(d.deps, () => c.ctx, { ...SEG, tracks: TWO_TRACKS });
@@ -2012,8 +2013,8 @@ describe("one segment with multiple voices: one track and number per local", () 
 
   /** The single-row majority path keeps its bare parent id; suffixes exist only for actual splits. */
   it("★ single-row segment: the id takes no suffix", async () => {
-    const rows: MossRow[] = [{ t0: 0, t1: 2, local: "S01", text: "你帮我看一下这个" }];
-    const d = makeDeps({ transcribeDiarize: async () => heardOf(rows) });
+    const rows: TestSpan[] = [{ t0: 0, t1: 2, text: "你帮我看一下这个" }];
+    const d = makeDeps({ transcribe: async () => heardOf(rows) });
     const c = makeCtx();
     d.deps.judge.open(c.ctx.events, IDLE_SIGNALS);
     await processSegment(d.deps, () => c.ctx, { ...SEG, tracks: TWO_TRACKS });
@@ -2024,58 +2025,58 @@ describe("one segment with multiple voices: one track and number per local", () 
     expect(d.submitted[0]?.row.spk_status).toBe("bound");
   });
 
-  /** Multiple rows from one speaker stay ordered and separate; merging creates N−1 unrecorded rows. */
-  it("★ one person split into several rows ⇒ all present, in order, all theirs", async () => {
-    const rows: MossRow[] = [
-      { t0: 0, t1: 1.2, local: "S01", text: "你要不要" },
-      { t0: 1.3, t1: 2.4, local: "S01", text: "你先看" },
-      { t0: 2.5, t1: 3, local: "S01", text: "先刷牙" }
-    ];
-    const d = makeDeps({ transcribeDiarize: async () => heardOf(rows) });
+  /** Consecutive words on the same diarizer track coalesce into one clean row with punctuation intact. */
+  it("★ one speaker across multiple words ⇒ one merged row with original punctuation", async () => {
+    const d = makeDeps({
+      transcribe: async () => ({
+        text: "你要不要，你先看，先刷牙。",
+        words: [
+          { word: "你要不要", t0: 0, t1: 1.0 },
+          { word: "你先看", t0: 1.2, t1: 2.1 },
+          { word: "先刷牙", t0: 2.3, t1: 3.0 }
+        ],
+        latencyMs: 7
+      })
+    });
     const c = makeCtx();
     d.deps.judge.open(c.ctx.events, IDLE_SIGNALS);
     await processSegment(d.deps, () => c.ctx, SEG);
 
-    expect(d.submitted.map((s) => s.row.text)).toEqual([
-      "V2: 你要不要",
-      "V2: 你先看",
-      "V2: 先刷牙"
-    ]);
-    // One local, one attribution, whatever its row count.
+    expect(d.submitted.map((s) => s.row.text)).toEqual(["V2: 你要不要，你先看，先刷牙。"]);
     expect(d.attributions()).toHaveLength(1);
   });
 
-  /**
-   * MOSS already decided the two locals are different people. When both overlap the same track
-   * most, the mapping must not merge them: the one with more overlap keeps the track.
-   */
-  it("★ two locals never share a track: the larger overlap wins, the other goes to its next track", async () => {
-    const rows: MossRow[] = [
-      { t0: 0, t1: 2, local: "S01", text: "你把那个" },
-      { t0: 2, t1: 3, local: "S02", text: "我来我来" }
-    ];
+  /** A word landing in a brief diarizer silence gap falls back to the nearest track within ±300 ms. */
+  it("★ word in a brief diarizer gap attributes to the nearest track within ±300 ms", async () => {
     const tracks = tracksOf(
       [
-        { speaker: 0, start: 0, end: 2.8 },
-        { speaker: 1, start: 2.6, end: 3 }
+        { speaker: 0, start: 0, end: 1.0 },
+        { speaker: 0, start: 1.4, end: 3.0 }
       ],
-      { 0: "V1", 1: "V3" }
+      { 0: "V1" }
     );
-    const d = makeDeps({ transcribeDiarize: async () => heardOf(rows) });
+    const d = makeDeps({
+      transcribe: async () =>
+        heardOf([
+          { t0: 0.2, t1: 0.9, text: "你把" },
+          { t0: 1.15, t1: 1.25, text: "那个" },
+          { t0: 1.6, t1: 2.4, text: "拿来" }
+        ])
+    });
     const c = makeCtx();
     d.deps.judge.open(c.ctx.events, IDLE_SIGNALS);
     await processSegment(d.deps, () => c.ctx, { ...SEG, tracks });
 
-    expect(d.submitted.map((s) => s.row.speaker)).toEqual(["V1", "V3"]);
+    expect(d.submitted.map((s) => s.row.text)).toEqual(["V1: 你把那个拿来"]);
   });
 
-  it("a local whose only track went to another local is V?, never merged", async () => {
-    const rows: MossRow[] = [
-      { t0: 0, t1: 2, local: "S01", text: "你把那个" },
-      { t0: 2, t1: 3, local: "S02", text: "我来我来" }
+  it("words far outside any active diarizer track stay V? (no_track) without contaminating track 0", async () => {
+    const rows: TestSpan[] = [
+      { t0: 0, t1: 1.2, text: "你把那个" },
+      { t0: 2.2, t1: 2.8, text: "我来我来" }
     ];
-    const tracks = tracksOf([{ speaker: 0, start: 0, end: 3 }], { 0: "V1" });
-    const d = makeDeps({ transcribeDiarize: async () => heardOf(rows) });
+    const tracks = tracksOf([{ speaker: 0, start: 0, end: 1.3 }], { 0: "V1" });
+    const d = makeDeps({ transcribe: async () => heardOf(rows) });
     const c = makeCtx();
     d.deps.judge.open(c.ctx.events, IDLE_SIGNALS);
     await processSegment(d.deps, () => c.ctx, { ...SEG, tracks });
@@ -2084,9 +2085,9 @@ describe("one segment with multiple voices: one track and number per local", () 
       "V1: 你把那个",
       `${UNKNOWN_SPEAKER_LABEL}: 我来我来`
     ]);
-    expect(d.attributions().map((a) => [a.local, a.track, a.status])).toEqual([
-      ["S01", 0, "bound"],
-      ["S02", null, "no_track"]
+    expect(d.attributions().map((a) => [a.track, a.status])).toEqual([
+      [0, "bound"],
+      [null, "no_track"]
     ]);
   });
 
@@ -2160,7 +2161,7 @@ describe("one segment with multiple voices: one track and number per local", () 
 
   /** Rows out of emission order still leave in time order — that is the contract. */
   it("rows leave in time order, not in the order the model emitted them", async () => {
-    const d = makeDeps({ transcribeDiarize: async () => heardOf([...TWO_SPEAKERS].reverse()) });
+    const d = makeDeps({ transcribe: async () => heardOf([...TWO_SPEAKERS].reverse()) });
     const c = makeCtx();
     d.deps.judge.open(c.ctx.events, IDLE_SIGNALS);
     await processSegment(d.deps, () => c.ctx, { ...SEG, tracks: TWO_TRACKS });
@@ -2175,32 +2176,46 @@ describe("the echo gate, row by row", () => {
   const speaking = (text: string): MouthState => ({ busy: () => true, spokenText: () => [text] });
 
   it("only one row is echo ⇒ drop that row; the other person's words still go out", async () => {
-    const rows: MossRow[] = [
-      { t0: 0, t1: 1.4, local: "S01", text: SPOKEN },
-      { t0: 1.6, t1: 3, local: "S02", text: "多多你别说了" }
+    const rows: TestSpan[] = [
+      { t0: 0, t1: 1.4, text: SPOKEN },
+      { t0: 1.6, t1: 3, text: "多多你别说了" }
     ];
-    const d = makeDeps({ transcribeDiarize: async () => heardOf(rows) });
+    const tracks = tracksOf(
+      [
+        { speaker: 0, start: 0, end: 1.5 },
+        { speaker: 1, start: 1.5, end: 3 }
+      ],
+      { 0: "V1", 1: "V2" }
+    );
+    const d = makeDeps({ transcribe: async () => heardOf(rows) });
     const c = makeCtx(undefined, speaking(SPOKEN));
     d.deps.judge.open(c.ctx.events, IDLE_SIGNALS);
-    await processSegment(d.deps, () => c.ctx, SEG);
+    await processSegment(d.deps, () => c.ctx, { ...SEG, tracks });
 
     expect(d.submitted).toHaveLength(1);
     expect(d.submitted[0]?.row.text).toBe("V2: 多多你别说了");
-    // The echo's local is never attributed: there is no voice to name.
-    expect(d.attributions().map((a) => a.local)).toEqual(["S02"]);
+    // The echo's track is never attributed: there is no voice to name.
+    expect(d.attributions().map((a) => a.track)).toEqual([1]);
     expect(d.logs.filter((l) => l.message === "echo text dropped")).toHaveLength(1);
   });
 
   it("all-echo rows skip judgment, V retention, and timeline", async () => {
-    const rows: MossRow[] = [
-      { t0: 0, t1: 1.4, local: "S01", text: SPOKEN },
-      { t0: 1.6, t1: 3, local: "S01", text: SPOKEN }
+    const rows: TestSpan[] = [
+      { t0: 0, t1: 1.4, text: SPOKEN },
+      { t0: 1.6, t1: 3, text: SPOKEN }
     ];
+    const tracks = tracksOf(
+      [
+        { speaker: 0, start: 0, end: 1.5 },
+        { speaker: 1, start: 1.5, end: 3 }
+      ],
+      { 0: "V1", 1: "V2" }
+    );
     const record = createMemoryRecord({ maxRows: 50 });
-    const d = makeDeps({ transcribeDiarize: async () => heardOf(rows) });
+    const d = makeDeps({ transcribe: async () => heardOf(rows) });
     const c = makeCtx(record, speaking(SPOKEN));
     d.deps.judge.open(c.ctx.events, IDLE_SIGNALS);
-    await processSegment(d.deps, () => c.ctx, SEG);
+    await processSegment(d.deps, () => c.ctx, { ...SEG, tracks });
 
     expect(d.submitted).toHaveLength(0);
     expect(c.actions).toHaveLength(0);
@@ -2217,7 +2232,7 @@ describe("the echo gate, row by row", () => {
 describe("unknown identity withholds the number, never the text", () => {
   it("a lone unattributed backchannel still reaches the record and the judge", async () => {
     const d = makeDeps({
-      transcribeDiarize: async () => heardOf([{ t0: 0, t1: 0.6, local: "S01", text: "嗯。" }])
+      transcribe: async () => heardOf([{ t0: 0, t1: 0.6, local: "S01", text: "嗯。" }])
     });
     const record = createMemoryRecord({ maxRows: 50 });
     const c = makeCtx(record);
@@ -2238,10 +2253,11 @@ describe("unknown identity withholds the number, never the text", () => {
 
   it("a mixed segment keeps both the named row and the unnamed short one", async () => {
     const d = makeDeps({
-      transcribeDiarize: async () =>
+      transcribe: async () =>
         heardOf([
-          { t0: 0, t1: 1.4, local: "S01", text: "他叫多多，他跟多多一个名。" },
-          { t0: 1.6, t1: 2.2, local: "S02", text: "嗯。" }
+          { t0: 0, t1: 1.4, text: "他叫多多，他跟多多一个名。" },
+          // >300 ms past track 0's end so it stays unattributed (`no_track`).
+          { t0: 1.9, t1: 2.5, text: "嗯。" }
         ])
     });
     const c = makeCtx();
@@ -2259,7 +2275,7 @@ describe("unknown identity withholds the number, never the text", () => {
   });
   it("keeps an attributed filler row as conversational signal", async () => {
     const d = makeDeps({
-      transcribeDiarize: async () => heardOf([{ t0: 0, t1: 1.4, local: "S01", text: "嗯。" }])
+      transcribe: async () => heardOf([{ t0: 0, t1: 1.4, local: "S01", text: "嗯。" }])
     });
     const c = makeCtx();
     d.deps.judge.open(c.ctx.events, IDLE_SIGNALS);
@@ -2315,7 +2331,7 @@ describe("production port over the real Silero artifact", () => {
         first = false;
         return detector;
       },
-      transcribeDiarize: async (wav) => {
+      transcribe: async (wav) => {
         seen.push(wav);
         return heardOf([]);
       }
@@ -2620,10 +2636,10 @@ describe("the owner label comes only from the segment's own audio", () => {
     expect(d.submitted[0]?.row).toMatchObject({ speaker: "V2", spk_status: "bound" });
   });
 
-  it("in a two-voice segment each local is offered with the voice count", async () => {
-    const rows: MossRow[] = [
-      { t0: 0, t1: 1.4, local: "S01", text: "你把那个" },
-      { t0: 1.6, t1: 3, local: "S02", text: "我来我来" }
+  it("in a two-voice segment each track is offered with the voice count", async () => {
+    const rows: TestSpan[] = [
+      { t0: 0, t1: 1.4, text: "你把那个" },
+      { t0: 1.6, t1: 3, text: "我来我来" }
     ];
     const { tracks, requests } = ownerTracks(
       [
@@ -2632,7 +2648,7 @@ describe("the owner label comes only from the segment's own audio", () => {
       ],
       { bound: { 0: "V2" } }
     );
-    const d = makeDeps({ transcribeDiarize: async () => heardOf(rows) });
+    const d = makeDeps({ transcribe: async () => heardOf(rows) });
     const c = makeCtx();
     d.deps.judge.open(c.ctx.events, IDLE_SIGNALS);
     await processSegment(d.deps, () => c.ctx, { ...SEG, tracks });
@@ -2719,7 +2735,7 @@ describe("the owner label comes only from the segment's own audio", () => {
   /** One segment on track 0 whose ear answers after a quick embedding has finished. */
   async function runAfterEmbedding(tracks: SegmentTracks) {
     const d = makeDeps({
-      transcribeDiarize: async () => {
+      transcribe: async () => {
         await new Promise((resolve) => setTimeout(resolve, 5));
         return heardOf([{ t0: 0, t1: SEG_SECONDS, local: "S01", text: "帮我查电话" }]);
       }
@@ -2743,7 +2759,7 @@ describe("the owner label comes only from the segment's own audio", () => {
       logs
     );
     const d = makeDeps({
-      transcribeDiarize: async () => {
+      transcribe: async () => {
         await new Promise((resolve) => setTimeout(resolve, 5));
         order.push("ear answered");
         return heardOf([{ t0: 0, t1: SEG_SECONDS, local: "S01", text: "帮我查电话" }]);
@@ -2787,13 +2803,13 @@ describe("the owner label comes only from the segment's own audio", () => {
       scorings.push(scoring);
       return scoring;
     };
-    for (const transcribeDiarize of [
+    for (const transcribe of [
       async () => heardOf([]),
-      async (): Promise<MossResult> => {
+      async (): Promise<AsrResult> => {
         throw new Error("ear down");
       }
     ]) {
-      const d = makeDeps({ transcribeDiarize });
+      const d = makeDeps({ transcribe });
       const c = makeCtx();
       d.deps.judge.open(c.ctx.events, IDLE_SIGNALS);
       await processSegment(d.deps, () => c.ctx, { ...SEG, tracks });

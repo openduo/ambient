@@ -8,7 +8,7 @@
  * infer: that this is speech, where it starts and ends, and that it is addressed.
  */
 
-import type { MossResult } from "./asr/moss";
+import type { AsrCallOptions, AsrResult } from "./asr/transcribe";
 import { CAPTURE_RATE, VAD_MAX_SEGMENT_MS } from "./perception-defaults";
 import { pcmToWav } from "./wav";
 
@@ -25,18 +25,17 @@ export type ClipDecoder = {
 
 export type VoiceNoteDeps = {
   openDecoder: () => Promise<ClipDecoder>;
-  /** The room segments' ear, with its settings (timeout, completion cap) unchanged. */
-  transcribeDiarize: (wav: Buffer, audioSeconds: number) => Promise<MossResult>;
+  /** The room segments' ear, called without word timestamps (voice notes have no diarizer). */
+  transcribe: (wav: Buffer, audioSeconds: number, call?: AsrCallOptions) => Promise<AsrResult>;
   onLog?: (message: string, detail?: Record<string, unknown>) => void;
 };
 
 /**
  * Longest piece handed to the ear, in samples.
  *
- * The ear's settings were derived on segments no longer than the capture fuse: the completion cap
- * (`ASR_MAX_COMPLETION_TOKENS`) is sized against the longest transcription of a 15 s segment, and
- * the hard deadline (`ASR_TIMEOUT_MS`) was set for that audio length. A longer piece would risk a
- * truncated transcript or a timeout, so a clip is split at the same bound the room uses.
+ * The ear's hard deadline (`ASR_TIMEOUT_MS`) is sized for segments up to the capture fuse (15 s).
+ * Splitting longer voice notes at the same bound keeps every piece within that latency envelope
+ * and allows pieces to transcribe in parallel.
  */
 export const VOICE_NOTE_MAX_PIECE_SAMPLES = (VAD_MAX_SEGMENT_MS * CAPTURE_RATE) / 1000;
 
@@ -106,22 +105,26 @@ export function createVoiceNoteTranscriber(deps: VoiceNoteDeps): VoiceNoteTransc
     if (pcm.length === 0) return { ok: false, reason: "no decodable audio" };
 
     const pieces = splitForAsr(pcm, VOICE_NOTE_MAX_PIECE_SAMPLES, VOICE_NOTE_CUT_FRAME_SAMPLES);
+    // Pieces are independent: dispatch in parallel while preserving piece order in the transcript.
+    const settled = await Promise.allSettled(
+      pieces.map((piece) => {
+        const audioSeconds = piece.length / 2 / CAPTURE_RATE;
+        return deps.transcribe(pcmToWav(piece, CAPTURE_RATE), audioSeconds, {
+          wordTimestamps: false
+        });
+      })
+    );
     const lines: string[] = [];
-    for (const [index, piece] of pieces.entries()) {
-      const audioSeconds = piece.length / 2 / CAPTURE_RATE;
-      let heard: MossResult;
-      try {
-        heard = await deps.transcribeDiarize(pcmToWav(piece, CAPTURE_RATE), audioSeconds);
-      } catch (error) {
+    for (const [index, outcome] of settled.entries()) {
+      if (outcome.status === "rejected") {
         // A missing piece would hand the brain a sentence with a hole it cannot see.
         deps.onLog?.("voice note asr failed", { piece: index, pieces: pieces.length });
         return {
           ok: false,
-          reason: `asr failed on piece ${index + 1}/${pieces.length}: ${String(error)}`
+          reason: `asr failed on piece ${index + 1}/${pieces.length}: ${String(outcome.reason)}`
         };
       }
-      // The ear already drops empty and fabricated rows; keep its time order.
-      for (const row of [...heard.rows].sort((a, b) => a.t0 - b.t0)) lines.push(row.text);
+      if (outcome.value.text !== "") lines.push(outcome.value.text);
     }
     const text = lines.join("\n");
     deps.onLog?.("voice note transcribed", {

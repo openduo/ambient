@@ -60,7 +60,7 @@ const MODEL_STATE_DIMS: readonly number[] = [2, 1, 128];
 const SILERO_MODEL_SHA256 = "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3";
 
 /**
- * Where the artifact lives. Same discipline as `AMBIENT_MOSS_URL`: unset means refuse to start and
+ * Where the artifact lives. Same discipline as `AMBIENT_ASR_URL`: unset means refuse to start and
  * say which variable, never "run degraded". No download happens at runtime, ever.
  */
 export const SILERO_MODEL_ENV = "CEREBELLUM_SILERO_MODEL";

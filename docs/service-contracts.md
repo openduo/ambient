@@ -7,8 +7,8 @@ what it does when a field is missing. Anything that honours a leg's contract can
 the same model served by another engine, a different model, or a hosted API.
 
 `services/` holds two different things. `services/cerebellum` is the cerebellum's own launcher and
-env template; it is part of this repository's service, not a replaceable leg. `services/moss-td`,
-`services/moss-cpp`, `services/diarizer`, `services/speaker-embed` and `services/understander` are
+env template; it is part of this repository's service, not a replaceable leg. `services/cohere-asr2`,
+`services/diarizer`, `services/speaker-embed` and `services/understander` are
 **reference deployments**: the way one GPU
 machine ran the upstream legs, recorded with the reasons for each flag. They are examples, and
 their `smoke.sh` scripts double as conformance tests for a replacement.
@@ -18,7 +18,7 @@ page disagree, the client is right and this page has a bug.
 
 | leg          | env                                                                                           | client                                                 | conformance test                  |
 | ------------ | --------------------------------------------------------------------------------------------- | ------------------------------------------------------ | --------------------------------- |
-| ears         | `AMBIENT_MOSS_URL`                                                                            | `packages/cerebellum/src/asr/moss.ts`                  | `services/moss-td/smoke.sh`       |
+| ears         | `AMBIENT_ASR_URL` (+ optional `AMBIENT_ASR_MODEL`, `AMBIENT_ASR_LANGUAGE`)                    | `packages/cerebellum/src/asr/transcribe.ts`            | `services/cohere-asr2/smoke.sh`   |
 | diarizer     | `AMBIENT_DIARIZER_URL`                                                                        | `packages/cerebellum/src/diarize/stream.ts`            | `services/diarizer/smoke.sh`      |
 | voiceprint   | `AMBIENT_SPEAKER_URL`                                                                         | `packages/cerebellum/src/speaker/embed.ts`             | `services/speaker-embed/smoke.sh` |
 | understander | `AMBIENT_UNDERSTAND_URL`, `AMBIENT_UNDERSTAND_MODEL`, `AMBIENT_UNDERSTAND_API_KEY` (optional) | `packages/cerebellum/src/understand/session/client.ts` | none shipped, see the section     |
@@ -28,61 +28,41 @@ Every URL is a **full route**. The client POSTs to (or, for the diarizer, opens 
 string as given and appends nothing. The one exception is the voiceprint health check, which
 resolves `/healthz` against the origin of the `/embed` URL.
 
-## Ears: transcription with diarization
+## Ears: speech-to-text with word timestamps
 
-**Request.** `POST` multipart form to `AMBIENT_MOSS_URL`, no explicit `Content-Type` header (the
+**Request.** `POST` multipart form to `AMBIENT_ASR_URL`, no explicit `Content-Type` header (the
 runtime writes the multipart boundary). Fields:
 
-| field                   | value                                                                                                  |
-| ----------------------- | ------------------------------------------------------------------------------------------------------ |
-| `model`                 | the served model name; the client default is `moss-td`                                                 |
-| `file`                  | the WAV bytes, part filename `audio.wav`, part type `audio/wav`                                        |
-| `response_format`       | `json`                                                                                                 |
-| `temperature`           | `0`                                                                                                    |
-| `max_completion_tokens` | `512` (`ASR_MAX_COMPLETION_TOKENS` in `perception-defaults.ts`)                                        |
-| `prompt`                | only when `CEREBELLUM_ASR_PROMPT_HINT` is non-empty: `CEREBELLUM_ASR_PROMPT_BASE` followed by the hint |
+| field                       | value                                                                       |
+| --------------------------- | --------------------------------------------------------------------------- |
+| `model`                     | `AMBIENT_ASR_MODEL` (optional, default `cohere`)                            |
+| `file`                      | the WAV bytes, part filename `audio.wav`, part type `audio/wav`             |
+| `language`                  | `AMBIENT_ASR_LANGUAGE` (optional, default `zh`); omitted when set to `auto` |
+| `response_format`           | `verbose_json` for live room segments; `json` for voice notes               |
+| `timestamp_granularities[]` | `word` (live room segments only)                                            |
 
-The server replaces its default instruction with a non-empty `prompt`, so the client sends the
-default instruction (`CEREBELLUM_ASR_PROMPT_BASE`) with the hint appended, never the hint alone.
-The `language` field is not sent: this server accepts it and does not use it. An ear behind
-`AMBIENT_MOSS_URL` must honour `prompt` or ignore it; `services/moss-cpp` ignores it, so a
-deployment on that ear leaves the hint empty.
+No `prompt`, `temperature`, or output-token cap is sent by the client; the server uses its own
+default greedy transcription decoding. The audio is 16 kHz mono s16le WAV, one voiced segment of
+up to 15 s. The client gives up after `ASR_TIMEOUT_MS` (15 s) and treats the interval as unheard.
 
-The audio is 16 kHz mono s16le WAV, one voiced segment of roughly up to 15 s. The client gives up
-after `ASR_TIMEOUT_MS` (15 s) and treats the interval as unheard.
+**Response.** HTTP 200 with a JSON body carrying a string `text`, plus `words: [{word, start, end}]`
+on live segments (`verbose_json`). Any non-2xx status, or a 200 without a string `text`, is an
+error for that segment. An empty string is valid and means no speech.
 
-**Response.** HTTP 200 with a JSON body carrying a string `text`. Any non-2xx status, or a 200
-without a string `text`, is an error for that segment. An empty string is valid and means no
-speech.
+**Speaker attribution is orthogonal to ASR.** The ear does not diarize. `diarize/word-assign.ts`
+places each word's `[start, end]` span onto the streaming diarizer's `TrackTimeline` (with a
+`±300 ms` nearest-track fallback for brief diarizer gaps and overlap-only `A-B(<=2)-A` flicker
+absorption), then slices each speaker run directly out of `text` so punctuation and Latin spacing
+survive verbatim.
 
-**The shape of `text` is the real contract.** The client does not read words; it reads rows:
+**What this means for a replacement.** Any standard OpenAI-compatible `/v1/audio/transcriptions`
+server (self-hosted or hosted API) that returns `text` and `words[]` timestamps drops in behind
+`AMBIENT_ASR_URL`. On Cohere Transcribe 2.0, passing `language=zh` (or `ja`) is required for
+80 ms per-character CTC alignment.
 
-```
-[<t0>][S<nn>]<text>[<t1>]
-```
-
-matched with the regular expression in `moss.ts`:
-
-```
-/\[(\d+(?:\.\d+)?)\]\[(S\d+)\]([\s\S]*?)\[(\d+(?:\.\d+)?)\]/g
-```
-
-`t0` and `t1` are seconds from the start of the submitted clip. `Snn` is a per-clip anonymous
-speaker label; it carries no meaning across clips. The cerebellum maps each label onto a diarizer track and
-numbers tracks through the voiceprint leg. The client drops rows with empty text, rows whose span is not
-positive, and rows whose span lies mostly past the real audio length. Bytes no row can be parsed
-from are counted and reported, not treated as failure.
-
-**What this means for a replacement.** The row format is that of MOSS-Transcribe-Diarize. A
-different joint transcription-plus-diarization model that emits the same rows drops in. A plain
-ASR endpoint does not, even a good one, because the client has no path for text without per-row
-speaker labels and timestamps. Pairing a generic ASR with a separate diarizer and emitting the
-rows from a small shim is possible, but nothing in this repository does it today; that is future
-work, and the parser is the place it would land.
-
-**Conformance.** `services/moss-td/smoke.sh <16k-mono.wav>` posts the same form the client posts
-and prints the raw `text`. A replacement passes when the printed rows match the shape above and
-the timestamps stay inside the clip.
+**Conformance.** `services/cohere-asr2/smoke.sh <16k-mono.wav> [zh]` posts the same form the
+cerebellum posts and prints the `verbose_json` response. A replacement passes when `text` is a
+string and `words[]` carries in-bounds `start`/`end` timestamps.
 
 ## Diarizer: streaming speaker tracks
 
@@ -110,9 +90,9 @@ A segment is `{"speaker": int, "start": s, "end": s}` in seconds from the stream
 tracks. Track numbers mean nothing in another stream. Frames past `diarized_s` are no evidence, not
 silence. Unknown message types and malformed segments are ignored.
 
-**What the cerebellum does with tracks.** Two things. Each segment's MOSS locals are mapped onto
-the tracks they overlap, one-to-one, and a row is labelled with the voice its track is bound to, or
-`V?` while it is not. Separately, single-track stretches with none of the device's own playback in
+**What the cerebellum does with tracks.** Two things. Each segment's ASR words are placed directly
+onto the tracks they overlap (`word-assign.ts`), and each speaker run is labelled with the voice its
+track is bound to, or `V?` while it is not. Separately, single-track stretches with none of the device's own playback in
 them are cut from the stream and sent to the voiceprint leg; a track is bound to a room voice once
 it holds enough audio (`SPEAKER_BIND_AFTER_S`). With the leg down every row is `V?`; transcripts and
 judgment are unaffected.

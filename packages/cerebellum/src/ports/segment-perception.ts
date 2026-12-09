@@ -4,23 +4,23 @@
 /**
  * Perception pipeline:
  *
- *     Opus -> decode -+-> voice segmenter -> MOSS transcription (per segment) -+-> judgment
- *                     |                                                        |
- *                     +-> diarizer stream -> tracks --------------------------+  (local -> track)
+ *     Opus -> decode -+-> voice segmenter -> ASR (text + word timestamps) -+-> word-assign -> judgment
+ *                     |                                                    |
+ *                     +-> diarizer stream -> tracks -----------------------+  (word -> track)
  *                                              \-> single-speaker cuts -> track binder -> V<n>
  *
- * Voice presence is decided only by the segmenter. MOSS writes the text and splits one clip's
- * voices; the diarizer follows voices across the stream; the binder gives each track an anonymous
- * room number (V2 on) once it has heard enough of it. The owner label (V1) comes only from the
- * segment's own audio, checked against the room's frozen owner template; it is the segment's
- * alone, never its track's.
+ * Voice presence is decided only by the segmenter. ASR writes the text and 80 ms word timestamps;
+ * the streaming diarizer is the sole speaker-turn authority across the stream; the binder gives
+ * each track an anonymous room number (V2 on) once it has heard enough of it. The owner label (V1)
+ * comes only from the segment's own audio, checked against the room's frozen owner template; it is
+ * the segment's alone, never its track's.
  *
- * Empty and echo-only MOSS results stop before attribution. The voiced-run gate decides after the
+ * Empty and echo-only ASR results stop before attribution. The voiced-run gate decides after the
  * ear, because its wake exception reads the ear's text.
  * `processSegment` remains exported so orchestration can be tested independently from segmentation.
  */
 
-import type { MossLocal, MossResult, MossRow } from "../asr/moss";
+import type { AsrResult } from "../asr/transcribe";
 import {
   createVoiceSegmenter,
   measureVoicedRun,
@@ -31,7 +31,7 @@ import {
   type VoicedSegment
 } from "../capture/voice-segmenter";
 import { CAPTURE_RATE, SPEAKER_MIN_CUT_S, UNKNOWN_SPEAKER_LABEL } from "../perception-defaults";
-import { assignLocals } from "../diarize/assign";
+import { assignWordsToTracks, type SpeakerRun } from "../diarize/word-assign";
 import type { DiarizerStream } from "../diarize/stream";
 import type { TrackTimeline } from "../diarize/timeline";
 import type { TrackBinder, UtteranceRequest, UtteranceScoring } from "../speaker/binder";
@@ -102,14 +102,10 @@ export type SegmentPerceptionDeps = {
    */
   resetDecode?(): void;
   /**
-   * The ears. One call returns transcription AND per-speaker attribution.
-   *
-   * `audioSeconds` is the caller's true duration of `wav`, not the model's
-   * opinion of it — it is the only reference the module's fabrication guard has
-   * (MOSS invents spans past the end of the audio on roughly one file in six,
-   * and the text on those spans is fabricated too).
+   * The ears. Returns transcript text and word-level timestamps in seconds.
+   * `audioSeconds` is the caller's true duration of `wav`, used to clamp word spans.
    */
-  transcribeDiarize(wav: Buffer, audioSeconds: number): Promise<MossResult>;
+  transcribe(wav: Buffer, audioSeconds: number): Promise<AsrResult>;
   /**
    * Open one diarizer stream. Called when the segmenter is built and again after every
    * discontinuity the segmenter treats as one. Absent: every row stays `V?`.
@@ -163,13 +159,13 @@ export type SegmentTracks = {
   audit?(track: number): TrackAudit;
 };
 
-/** One MOSS local after attribution. `label` goes in front of its rows; `V?` when unattributed. */
-type ResolvedLocal = {
+/** One diarizer track after attribution. `label` goes in front of its runs; `V?` when unattributed. */
+type ResolvedTrack = {
   label: string;
   speaker: string | null;
   status: string;
   track: number | null;
-  /** Seconds of the local's rows the picked track overlaps. Diagnostic. */
+  /** Seconds of the track's surviving runs that overlapped this track in the diarizer. Diagnostic. */
   overlapS: number;
 };
 
@@ -183,33 +179,21 @@ function roundAudit(a: TrackAudit): TrackAudit {
 }
 
 /**
- * Attribute each local to a room voice: local -> diarizer track (one-to-one, by overlapping
- * speech) -> the anonymous voice that track is bound to. **Never throws**: a local without a
- * track, or on an unbound track, is `V?` here. The owner check follows (`verifyOwners`).
+ * Attribute each distinct diarizer track present in `runs` to a room voice.
+ * **Never throws**: an unattributed run (`track === null`) or an unbound track is `V?` here.
+ * The owner check follows (`verifyOwners`).
  */
-function resolveLocals(
-  input: { startSample?: number },
+function resolveTracks(
+  available: boolean,
   tracks: SegmentTracks | null,
-  pairs: readonly { local: MossLocal; localRows: readonly MossRow[] }[]
-): Map<string, ResolvedLocal> {
-  const out = new Map<string, ResolvedLocal>();
-  const origin = tracks?.originSample ?? null;
-  const startSample = input.startSample;
-  const available = tracks !== null && origin !== null && startSample !== undefined;
-  const offsetS = available ? (startSample - origin) / CAPTURE_RATE : 0;
-  const overlap = pairs.map(({ localRows }) => {
-    const seconds = new Map<number, number>();
-    if (!available) return seconds;
-    for (const row of localRows) {
-      for (const [track, s] of tracks.timeline.overlap(offsetS + row.t0, offsetS + row.t1)) {
-        seconds.set(track, (seconds.get(track) ?? 0) + s);
-      }
-    }
-    return seconds;
-  });
-  const picked = assignLocals(overlap);
-  pairs.forEach(({ local }, i) => {
-    const track = picked[i] ?? null;
+  runs: readonly SpeakerRun[]
+): Map<number | null, ResolvedTrack> {
+  const overlapByTrack = new Map<number | null, number>();
+  for (const run of runs) {
+    overlapByTrack.set(run.track, (overlapByTrack.get(run.track) ?? 0) + run.overlapS);
+  }
+  const out = new Map<number | null, ResolvedTrack>();
+  for (const [track, overlap] of overlapByTrack) {
     const voice = track === null || !tracks ? null : tracks.voiceOf(track);
     const status = !available
       ? "diarizer_unavailable"
@@ -218,26 +202,27 @@ function resolveLocals(
         : voice
           ? "bound"
           : "unbound";
-    out.set(local.local, {
+    out.set(track, {
       label: voice ?? UNKNOWN_SPEAKER_LABEL,
       speaker: voice,
       status,
       track,
-      overlapS: track === null ? 0 : Number((overlap[i]?.get(track) ?? 0).toFixed(2))
+      overlapS: track === null ? 0 : Number(overlap.toFixed(2))
     });
-  });
+  }
   return out;
 }
 
 /**
- * Check every local against the room's owner template from the segment's own embedding, started
- * when the segment closed. A verified local is the owner whatever its track is bound to; any other
- * keeps its track's anonymous label. The binder decides eligibility and logs every decision.
- * Nothing waits here: an embedding still running leaves the owner unverified.
+ * Check every distinct speaker track against the room's owner template from the segment's own
+ * embedding, started when the segment closed. A verified single-speaker segment is the owner
+ * whatever its track is bound to; any other keeps its track's anonymous label. The binder decides
+ * eligibility and logs every decision. Nothing waits here: an embedding still running leaves the
+ * owner unverified.
  */
 function verifyOwners(
   deps: SegmentPerceptionDeps,
-  speakers: Map<string, ResolvedLocal>,
+  speakers: Map<number | null, ResolvedTrack>,
   tracks: SegmentTracks | null,
   input: { uttId: string; farEnd?: boolean },
   seconds: number,
@@ -265,18 +250,17 @@ function verifyOwners(
   }
 }
 
-/** One line per local with its final label: what the rows carry. Numbers and labels only. */
+/** One line per distinct track with its final label: what the rows carry. Numbers and labels only. */
 function logAttribution(
   deps: SegmentPerceptionDeps,
   input: { uttId: string; farEnd?: boolean; closeReason?: string },
   tracks: SegmentTracks | null,
-  speakers: ReadonlyMap<string, ResolvedLocal>
+  speakers: ReadonlyMap<number | null, ResolvedTrack>
 ): void {
-  for (const [local, resolved] of speakers) {
+  for (const resolved of speakers.values()) {
     const track = resolved.track;
     deps.onLog?.("speaker", {
       uttId: input.uttId,
-      local,
       track,
       overlapS: resolved.overlapS,
       status: resolved.status,
@@ -381,66 +365,61 @@ async function hearAndAdmit(
   }
 ): Promise<void> {
   const { wav, audioSeconds, scoring, voicedRun, externalRun } = m;
-  let heard: MossResult;
+  let heard: AsrResult;
   try {
-    heard = await deps.transcribeDiarize(wav, audioSeconds);
+    heard = await deps.transcribe(wav, audioSeconds);
   } catch (error) {
     deps.onLog?.("asr failed", { uttId: input.uttId, error: String(error) });
     return;
   }
 
+  const tracks = input.tracks ?? null;
+  const origin = tracks?.originSample ?? null;
+  const startSample = input.startSample;
+  const available = tracks !== null && origin !== null && startSample !== undefined;
+  const offsetS = available ? (startSample - origin) / CAPTURE_RATE : 0;
+
+  const rawRuns = assignWordsToTracks({
+    text: heard.text,
+    words: heard.words,
+    audioSeconds,
+    timeline: available ? tracks.timeline : null,
+    offsetS
+  });
+
   deps.onLog?.("asr timing", {
     uttId: input.uttId,
     latencyMs: heard.latencyMs,
     audioSeconds,
-    rows: heard.rows.length,
-    locals: heard.locals.length,
+    words: heard.words.length,
+    rows: rawRuns.length,
     farEnd: Boolean(input.farEnd)
   });
 
-  if (heard.rows.length === 0) {
+  if (rawRuns.length === 0) {
     /**
      * **Empty-text segments stop here**: no row, nothing to attribute or judge. Voiceprints do
      * not come from segments at all (the binder reads diarizer tracks), so nothing else is lost.
      *
-     * The drop itself must be loud. From the user's side, "it heard me and said
-     * nothing" is indistinguishable from every other silent failure in this
-     * chain, and one deaf-room report burned an hour because no log could say
-     * whether segments were even reaching ASR. One line with the
-     * audio shape tells "ASR heard nothing" apart from "the segment never got
-     * here".
-     *
-     * Degenerate model output lands here too, not on the error path. A noise
-     * clip that produced 341 zero-text rows, and rows whose claimed spans were
-     * fabricated past the end of the audio, both parse to zero rows by the
-     * module's own hygiene rules — "the model said nothing usable" is the same
-     * fact as "the model said nothing". `residueBytes` is the only place a
-     * serving regression (rows the grammar no longer matches) becomes visible,
-     * so it rides along: a non-zero residue on a dropped segment says the ears
-     * spoke and we could not read them.
-     *
      * **This message must never merge with `voice absent`.** "The voice detector accepted
      * this and the ear returned nothing" and "the voice detector found no voice" are different
-     * defects with opposite fixes — one is an ear or a segment-boundary problem, the other is a
-     * detector operating-point problem — and a single counter covering both hides whichever is
-     * rarer. They are separate log messages for that reason, not for readability.
+     * defects with opposite fixes.
      */
     deps.onLog?.("asr empty, segment dropped", {
       uttId: input.uttId,
-      ms: Math.round(input.pcm.length / 32),
-      residueBytes: heard.residueBytes
+      ms: Math.round(input.pcm.length / 32)
     });
     return;
   }
 
   /**
-   * Drop echo per row before speaker attribution, timeline persistence, or
+   * Drop echo per speaker run before speaker attribution, timeline persistence, or
    * judgment. Segment-level filtering would also discard a person speaking over playback.
    * Read comparison text now; a missing epoch fails open rather than swallowing speech.
    */
   const spokenText = context()?.mouth.spokenText() ?? [];
-  const rows: MossRow[] = [];
-  for (const candidate of heard.rows) {
+  const rows: SpeakerRun[] = [];
+  for (const candidate of rawRuns) {
     const echoSim = echoSimilarityOf(candidate.text, spokenText);
     if (echoSim === null) {
       rows.push(candidate);
@@ -455,24 +434,10 @@ async function hearAndAdmit(
     });
   }
   if (rows.length === 0) return;
-  // Time order is the transcript's contract; the module preserves the model's
-  // emission order, which is not the same statement.
-  rows.sort((a, b) => a.t0 - b.t0);
 
-  /**
-   * Attribution — every local of the segment at once, so the mapping can stay one-to-one (MOSS
-   * said these are different voices; the mapping must not merge them). Locals whose every row was
-   * our own echo never enter: there is no voice to attribute.
-   */
-  const speakers = resolveLocals(
-    input,
-    input.tracks ?? null,
-    heard.locals
-      .map((local) => ({ local, localRows: rows.filter((r) => r.local === local.local) }))
-      .filter((p) => p.localRows.length > 0)
-  );
-  verifyOwners(deps, speakers, input.tracks ?? null, input, audioSeconds, scoring);
-  logAttribution(deps, input, input.tracks ?? null, speakers);
+  const speakers = resolveTracks(available, tracks, rows);
+  verifyOwners(deps, speakers, tracks, input, audioSeconds, scoring);
+  logAttribution(deps, input, tracks, speakers);
 
   /**
    * After the ear, so its wake exception can read the text; before any row, so a dropped
@@ -495,7 +460,7 @@ async function hearAndAdmit(
   const at = new Date(input.startedAt).toISOString();
   const admitted: { uttId: string; row: TranscriptRow }[] = [];
   for (const [index, heardRow] of rows.entries()) {
-    const resolved = speakers.get(heardRow.local);
+    const resolved = speakers.get(heardRow.track);
     const speaker = resolved?.speaker ?? null;
     const row: TranscriptRow = {
       /** Use acoustic segment start so model latency cannot fabricate row order. */
@@ -557,7 +522,7 @@ function gateSegment(
     ms: number;
     silero: VoicedRun;
     externalMs: number | null;
-    rows: readonly MossRow[];
+    rows: readonly SpeakerRun[];
   }
 ): boolean {
   const sileroShort = !m.silero.sustained;

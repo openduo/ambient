@@ -3,7 +3,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import type { MossResult } from "../src/asr/moss";
+import type { AsrCallOptions, AsrResult } from "../src/asr/transcribe";
 import {
   createVoiceNoteTranscriber,
   splitForAsr,
@@ -21,13 +21,8 @@ function pcm(samples: number, level = 1000, quietFrom = -1, quietTo = -1): Buffe
   return out;
 }
 
-function moss(texts: string[]): MossResult {
-  return {
-    rows: texts.map((text, i) => ({ t0: i, t1: i + 1, local: "S01", text })),
-    locals: [],
-    residueBytes: 0,
-    latencyMs: 1
-  };
+function asr(text: string): AsrResult {
+  return { text, words: [], latencyMs: 1 };
 }
 
 describe("splitForAsr", () => {
@@ -66,41 +61,45 @@ function decoder(samplesPerPacket: number, freed: { n: number }): ClipDecoder {
 }
 
 describe("createVoiceNoteTranscriber", () => {
-  it("decodes the clip with its own decoder and returns the ear's rows in time order", async () => {
+  it("decodes the clip with its own decoder and requests plain JSON without word timestamps", async () => {
     const freed = { n: 0 };
-    const transcribeDiarize = vi.fn<(wav: Buffer, seconds: number) => Promise<MossResult>>(
-      async () => ({
-        ...moss([]),
-        rows: [
-          { t0: 2, t1: 3, local: "S01", text: "第二句" },
-          { t0: 0, t1: 1, local: "S01", text: "第一句" }
-        ]
-      })
-    );
-    const transcribe = createVoiceNoteTranscriber({
+    const transcribe = vi.fn<
+      (wav: Buffer, seconds: number, call?: AsrCallOptions) => Promise<AsrResult>
+    >(async () => asr("第一句。第二句。"));
+    const run = createVoiceNoteTranscriber({
       openDecoder: async () => decoder(320, freed),
-      transcribeDiarize
+      transcribe
     });
-    const outcome = await transcribe([new Uint8Array([1]), new Uint8Array([2])]);
-    expect(outcome).toEqual({ ok: true, text: "第一句\n第二句" });
-    expect(transcribeDiarize).toHaveBeenCalledTimes(1);
-    expect(transcribeDiarize.mock.calls[0]?.[1]).toBeCloseTo(0.04);
+    const outcome = await run([new Uint8Array([1]), new Uint8Array([2])]);
+    expect(outcome).toEqual({ ok: true, text: "第一句。第二句。" });
+    expect(transcribe).toHaveBeenCalledTimes(1);
+    expect(transcribe.mock.calls[0]?.[1]).toBeCloseTo(0.04);
+    expect(transcribe.mock.calls[0]?.[2]).toEqual({ wordTimestamps: false });
     expect(freed.n).toBe(1);
   });
 
-  it("splits a clip longer than the ear accepts and joins the pieces in order", async () => {
-    let call = 0;
+  it("splits a clip longer than the ear accepts, dispatches pieces in parallel, and joins in order", async () => {
+    let inflight = 0;
+    let peakInflight = 0;
     const seconds: number[] = [];
-    const transcribe = createVoiceNoteTranscriber({
+    let nextIdx = 0;
+    const run = createVoiceNoteTranscriber({
       // 1 s per packet, 40 packets = 40 s of audio.
       openDecoder: async () => decoder(16000, { n: 0 }),
-      transcribeDiarize: async (_wav, audioSeconds) => {
+      transcribe: async (_wav, audioSeconds) => {
+        const myIdx = ++nextIdx;
         seconds.push(audioSeconds);
-        return moss([`piece ${++call}`]);
+        inflight += 1;
+        peakInflight = Math.max(peakInflight, inflight);
+        // Resolve later pieces sooner to prove output preserves piece order, not completion order.
+        await new Promise((r) => setTimeout(r, Math.max(1, (6 - myIdx) * 5)));
+        inflight -= 1;
+        return asr(`piece ${myIdx}`);
       }
     });
-    const outcome = await transcribe(Array.from({ length: 40 }, () => new Uint8Array([1])));
+    const outcome = await run(Array.from({ length: 40 }, () => new Uint8Array([1])));
     expect(seconds.length).toBeGreaterThan(2);
+    expect(peakInflight).toBe(seconds.length);
     for (const s of seconds) expect(s).toBeLessThanOrEqual(15);
     expect(seconds.reduce((a, b) => a + b, 0)).toBeCloseTo(40);
     expect(outcome).toEqual({
@@ -110,49 +109,49 @@ describe("createVoiceNoteTranscriber", () => {
   });
 
   it("returns an empty transcript when the ear hears nothing", async () => {
-    const transcribe = createVoiceNoteTranscriber({
+    const run = createVoiceNoteTranscriber({
       openDecoder: async () => decoder(320, { n: 0 }),
-      transcribeDiarize: async () => moss([])
+      transcribe: async () => asr("")
     });
-    expect(await transcribe([new Uint8Array([1])])).toEqual({ ok: true, text: "" });
+    expect(await run([new Uint8Array([1])])).toEqual({ ok: true, text: "" });
   });
 
   it("fails the whole clip when any piece fails, rather than return a transcript with a hole", async () => {
     let call = 0;
-    const transcribe = createVoiceNoteTranscriber({
+    const run = createVoiceNoteTranscriber({
       openDecoder: async () => decoder(16000, { n: 0 }),
-      transcribeDiarize: async () => {
-        if (++call === 2) throw new Error("MOSS transcription failed — HTTP 500");
-        return moss(["ok"]);
+      transcribe: async () => {
+        if (++call === 2) throw new Error("ASR transcription failed — HTTP 500");
+        return asr("ok");
       }
     });
-    const outcome = await transcribe(Array.from({ length: 40 }, () => new Uint8Array([1])));
+    const outcome = await run(Array.from({ length: 40 }, () => new Uint8Array([1])));
     expect(outcome.ok).toBe(false);
     expect(outcome).toMatchObject({ reason: expect.stringContaining("HTTP 500") });
   });
 
   it("fails when no packet decodes, and frees the decoder", async () => {
     const freed = { n: 0 };
-    const transcribeDiarize = vi.fn(async () => moss(["x"]));
-    const transcribe = createVoiceNoteTranscriber({
+    const transcribe = vi.fn(async () => asr("x"));
+    const run = createVoiceNoteTranscriber({
       openDecoder: async () => decoder(320, freed),
-      transcribeDiarize
+      transcribe
     });
-    expect(await transcribe([new Uint8Array([0xff])])).toEqual({
+    expect(await run([new Uint8Array([0xff])])).toEqual({
       ok: false,
       reason: "no decodable audio"
     });
-    expect(transcribeDiarize).not.toHaveBeenCalled();
+    expect(transcribe).not.toHaveBeenCalled();
     expect(freed.n).toBe(1);
   });
 
   it("reports a decoder that cannot be built", async () => {
-    const transcribe = createVoiceNoteTranscriber({
+    const run = createVoiceNoteTranscriber({
       openDecoder: async () => {
         throw new Error("wasm");
       },
-      transcribeDiarize: async () => moss([])
+      transcribe: async () => asr("")
     });
-    expect(await transcribe([new Uint8Array([1])])).toMatchObject({ ok: false });
+    expect(await run([new Uint8Array([1])])).toMatchObject({ ok: false });
   });
 });
