@@ -65,17 +65,20 @@ export type UtteranceScoring = {
   settled: Promise<void>;
 };
 
-/** One segment's local offered for owner verification. */
+/** One segment's track offered for owner verification. */
 export type UtteranceRequest = {
   uttId: string;
   /** The diarizer track the utterance was attributed to; null when it has none. */
   track: number | null;
+  /** Clean audio duration (seconds): per-track single-speaker duration when `perTrack` is true. */
   seconds: number;
-  /** Voices the segment holds. Only a single-voice segment is eligible. */
+  /** Voices the segment holds. Whole-segment fallback requires 1; per-track slices may coexist. */
   speakers: number;
+  /** True when `scoring` was computed from this track's own pure single-speaker PCM slice. */
+  perTrack?: boolean;
   /** Our own playback overlapped the segment, so its audio holds a second voice. */
   farEnd: boolean;
-  /** The segment's embedding from `score`; null when none was started. */
+  /** The embedding from `score`; null when none was started. */
   scoring: UtteranceScoring | null;
 };
 
@@ -126,6 +129,12 @@ type TrackState = {
   voice: string | null;
   /** Library generation the voice was bound under. */
   generation: number;
+  /**
+   * True once this continuous stream's track has passed a clean owner check against the frozen
+   * template; lets short (`< minS`) or `farEnd` utterances on the same track inherit `V1`.
+   * Revoked immediately if any later clean segment or cut scores below `ownerPoint.guard`.
+   */
+  ownerVerified: boolean;
 };
 
 export function createTrackBinder(opts: {
@@ -146,7 +155,14 @@ export function createTrackBinder(opts: {
   function stateOf(track: number): TrackState {
     let state = tracks.get(track);
     if (!state) {
-      state = { sum: null, cuts: 0, seconds: 0, voice: null, generation: 0 };
+      state = {
+        sum: null,
+        cuts: 0,
+        seconds: 0,
+        voice: null,
+        generation: 0,
+        ownerVerified: false
+      };
       tracks.set(track, state);
     }
     return state;
@@ -231,6 +247,28 @@ export function createTrackBinder(opts: {
     if (closed) return;
     const template = usableTemplate();
     const guardScore = template ? ownerScore(template, vector) : null;
+    if (state.ownerVerified) {
+      if (guardScore !== null && guardScore < opts.ownerPoint.guard) {
+        state.ownerVerified = false;
+        opts.onLog?.("speaker track owner revoked, cut below guard", {
+          track,
+          seconds: Number(state.seconds.toFixed(1)),
+          cuts: state.cuts,
+          guardScore: round(guardScore),
+          guard: opts.ownerPoint.guard,
+          template: template?.hash ?? null
+        });
+      } else {
+        opts.onLog?.("speaker track held, verified owner", {
+          track,
+          seconds: Number(state.seconds.toFixed(1)),
+          cuts: state.cuts,
+          guardScore: guardScore === null ? null : round(guardScore),
+          template: template?.hash ?? null
+        });
+        return;
+      }
+    }
     const taken = new Set<string>();
     for (const [other, s] of tracks) {
       const voice = current(s);
@@ -327,9 +365,16 @@ export function createTrackBinder(opts: {
       opts.onLog?.("speaker owner abstained", { ...base, reason, ...extra });
       return null;
     };
-    if (request.speakers !== 1) return abstain("multiple_speakers");
-    if (request.farEnd && requires("not_far_end")) return abstain("far_end");
-    if (request.seconds < opts.ownerPoint.minS) return abstain("short");
+    const tryInherit = (reason: "short" | "far_end"): string | null => {
+      if (request.track !== null && tracks.get(request.track)?.ownerVerified) {
+        opts.onLog?.("speaker owner inherited", { ...base, reason });
+        return OWNER_LABEL;
+      }
+      return abstain(reason);
+    };
+    if (!request.perTrack && request.speakers !== 1) return abstain("multiple_speakers");
+    if (request.farEnd && requires("not_far_end")) return tryInherit("far_end");
+    if (request.seconds < opts.ownerPoint.minS) return tryInherit("short");
     const scoring = request.scoring;
     if (!scoring) return abstain("not_scored");
     const read = scoring.read();
@@ -342,6 +387,18 @@ export function createTrackBinder(opts: {
     if (!template) return abstain("template_model");
     const s = ownerScore(template, read.vector);
     const owner = s >= opts.ownerPoint.threshold;
+    if (request.track !== null) {
+      if (owner) {
+        stateOf(request.track).ownerVerified = true;
+      } else if (s < opts.ownerPoint.guard && tracks.get(request.track)?.ownerVerified) {
+        stateOf(request.track).ownerVerified = false;
+        opts.onLog?.("speaker track owner revoked, segment below guard", {
+          ...base,
+          score: s,
+          guard: opts.ownerPoint.guard
+        });
+      }
+    }
     // The one line per eligible segment the monitor reads: numbers only.
     opts.onLog?.("speaker owner check", {
       ...base,

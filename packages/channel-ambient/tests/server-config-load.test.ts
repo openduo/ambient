@@ -335,18 +335,18 @@ describe("the descriptor's mouth switch", () => {
       )
     });
 
-  it("is read from the descriptor; a room without it has none", () => {
-    const { rooms } = load("---\ncerebellum: alt\nmouth: cerebellum\n---\n");
+  it("defaults to cerebellum for every room; mouth: channel or cerebellum: none opts out", () => {
+    const { rooms } = load("---\ncerebellum: alt\nmouth: channel\n---\n");
     expect(rooms.map((r) => [r.roomId, r.mouth])).toEqual([
-      ["kitchen", "cerebellum"],
-      ["study", undefined]
+      ["kitchen", undefined],
+      ["study", "cerebellum"]
     ]);
-    expect(rooms[1]).not.toHaveProperty("mouth");
+    expect(rooms[0]).not.toHaveProperty("mouth");
   });
 
-  it("an unknown value leaves the room off and is reported", () => {
-    const { rooms, issues } = load("---\nmouth: channel\n---\n");
-    expect(rooms[0]).not.toHaveProperty("mouth");
+  it("an unknown value is reported and falls back to the default", () => {
+    const { rooms, issues } = load("---\nmouth: bogus\n---\n");
+    expect(rooms[0]?.mouth).toBe("cerebellum");
     expect(issues).toContainEqual(expect.stringContaining("mouth — wrong-type"));
   });
 });

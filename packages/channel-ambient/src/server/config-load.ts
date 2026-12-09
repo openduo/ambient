@@ -269,7 +269,9 @@ export function loadAmbientRuntimeConfig(input: {
       ...(instance?.cerebellum === "alt" || instance?.cerebellum === "none"
         ? { cerebellum: instance.cerebellum }
         : {}),
-      ...(instance?.mouth === "cerebellum" ? { mouth: "cerebellum" as const } : {}),
+      ...(instance?.cerebellum !== "none" && instance?.mouth !== "channel"
+        ? { mouth: "cerebellum" as const }
+        : {}),
       ...(typeof rawTenant === "string" ? { tenant: rawTenant } : {}),
       explainPlayback: ![kindBody, descriptorBody].some((body) =>
         body.includes("<ambient-playback>")

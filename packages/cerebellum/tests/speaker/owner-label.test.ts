@@ -9,13 +9,15 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { SPEAKER_BIND_AFTER_S } from "../../src/perception-defaults";
+import { createTrackTimeline } from "../../src/diarize/timeline";
+import { CAPTURE_RATE, SPEAKER_BIND_AFTER_S } from "../../src/perception-defaults";
 import {
   createTrackBinder,
   type OwnerOperatingPoint,
   type UtteranceRequest
 } from "../../src/speaker/binder";
 import type { OwnerTemplate } from "../../src/speaker/owner-template";
+import { sliceSingleTrackPcm } from "../../src/speaker/track-cuts";
 import { createVoiceLibraryFactory } from "../../src/speaker/voice-library";
 
 const OWNER = [1, 0, 0];
@@ -171,5 +173,54 @@ describe("the owner label", () => {
     expect(await verify(1, 5)).toBe("V1");
     expect(await verify(1, 5)).toBeNull();
     expect(binder.voiceOf(1)).toBe(bound);
+  });
+
+  it("per-track single-speaker slices verify each track independently in a multi-speaker segment", async () => {
+    const { verify } = binderOver([OWNER, OTHER]);
+    // Both tracks coexist in one segment (`speakers: 2`), each scored on its own clean slice.
+    expect(await verify(0, 2.5, { speakers: 2, perTrack: true })).toBe("V1");
+    expect(await verify(1, 2.5, { speakers: 2, perTrack: true })).toBeNull();
+  });
+
+  it("a verified owner track inherits V1 on short and farEnd utterances, and revokes below guard", async () => {
+    const { binder, verify, cut, messages } = binderOver([OWNER, at(0.3), OWNER, IMPOSTOR]);
+    // Before verification, short and farEnd abstain.
+    expect(await verify(0, 1.2)).toBeNull();
+    expect(await verify(0, 2.5, { farEnd: true })).toBeNull();
+    // Clean >= 2 s utterance verifies track 0.
+    expect(await verify(0, 2.5)).toBe("V1");
+    // Short and farEnd utterances on track 0 now inherit V1.
+    expect(await verify(0, 1.2)).toBe("V1");
+    expect(await verify(0, 2.5, { farEnd: true })).toBe("V1");
+    expect(messages).toContain("speaker owner inherited");
+    // A clean utterance scoring below guard revokes track 0's owner verification.
+    expect(await verify(0, 2.5)).toBeNull();
+    expect(await verify(0, 1.2)).toBeNull();
+    expect(messages).toContain("speaker track owner revoked, segment below guard");
+    // Re-verify track 0, then revoke via a TrackCutter cut below guard.
+    expect(await verify(0, 2.5)).toBe("V1");
+    binder.add([cut(0, SPEAKER_BIND_AFTER_S)]);
+    await binder.idle();
+    expect(messages).toContain("speaker track owner revoked, cut below guard");
+    expect(await verify(0, 1.2)).toBeNull();
+  });
+
+  it("sliceSingleTrackPcm extracts pure single-speaker audio per track and drops overlap frames", () => {
+    const tl = createTrackTimeline();
+    tl.apply({
+      diarizedS: 5,
+      ended: [
+        { speaker: 0, start: 0.0, end: 2.5 },
+        // Overlaps track 0 during [2.0, 2.5], then solo during [2.5, 4.5].
+        { speaker: 1, start: 2.0, end: 4.5 }
+      ],
+      active: []
+    });
+    const pcm = Buffer.alloc(5 * CAPTURE_RATE * 2);
+    const slices = sliceSingleTrackPcm({ pcm, timeline: tl, offsetS: 0 });
+    expect(slices.get(0)?.seconds).toBe(2.0);
+    expect(slices.get(1)?.seconds).toBe(2.0);
+    expect(slices.get(0)?.pcm.length).toBe(2 * CAPTURE_RATE * 2);
+    expect(slices.get(1)?.pcm.length).toBe(2 * CAPTURE_RATE * 2);
   });
 });

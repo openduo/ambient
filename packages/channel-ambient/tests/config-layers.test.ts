@@ -206,10 +206,12 @@ describe("the env allowlist matches package.json", () => {
 
 /** The mouth switch is one room's trial: a kind value would switch every room at once. */
 describe("the descriptor's mouth switch", () => {
-  it("accepts cerebellum on the instance with no issue", () => {
-    expect(resolveAmbientConfig({ instance: { mouth: "cerebellum" }, env: NO_ENV })).toEqual({
-      issues: []
-    });
+  it("accepts cerebellum and channel on the instance with no issue", () => {
+    for (const value of ["cerebellum", "channel"]) {
+      expect(resolveAmbientConfig({ instance: { mouth: value }, env: NO_ENV })).toEqual({
+        issues: []
+      });
+    }
   });
 
   it("records a kind-level value as instance-only", () => {
@@ -224,15 +226,15 @@ describe("the descriptor's mouth switch", () => {
     ]);
   });
 
-  it("records any other instance value as wrong-type, and the room stays off", () => {
-    for (const value of ["channel", true, 1]) {
+  it("records any other instance value as wrong-type, and keeps the default cerebellum mouth", () => {
+    for (const value of ["other", true, 1]) {
       const cfg = resolveAmbientConfig({ instance: { mouth: value }, env: NO_ENV });
       expect(cfg.issues).toEqual([
         {
           layer: "instance",
           key: "mouth",
           reason: "wrong-type",
-          detail: expect.stringContaining("the room keeps the channel's mouth")
+          detail: expect.stringContaining("the room keeps the default cerebellum mouth")
         }
       ]);
     }

@@ -98,7 +98,7 @@ export function resolveAmbientConfig(input: AmbientConfigInput = {}): AmbientEff
     });
   }
 
-  // The mouth switch is a room's trial; a kind value would switch every room at once.
+  // Mouth mode defaults to cerebellum for every room; a room may explicitly opt out with `channel`.
   if (input.kind?.mouth !== undefined) {
     issues.push({
       layer: "kind",
@@ -108,12 +108,12 @@ export function resolveAmbientConfig(input: AmbientConfigInput = {}): AmbientEff
     });
   }
   const rawMouth = input.instance?.mouth;
-  if (rawMouth !== undefined && rawMouth !== "cerebellum") {
+  if (rawMouth !== undefined && rawMouth !== "cerebellum" && rawMouth !== "channel") {
     issues.push({
       layer: "instance",
       key: "mouth",
       reason: "wrong-type",
-      detail: `"mouth" is ${JSON.stringify(rawMouth)}, and only "cerebellum" is defined; the room keeps the channel's mouth`
+      detail: `"mouth" is ${JSON.stringify(rawMouth)}, and only "cerebellum" or "channel" is defined; the room keeps the default cerebellum mouth`
     });
   }
 

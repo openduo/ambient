@@ -55,6 +55,73 @@ function singleTrack(mask: number): number | null {
   return 31 - Math.clz32(mask);
 }
 
+/** One track's pure single-speaker audio extracted from a closed segment (no overlap, no silence). */
+export type SegmentTrackSlice = {
+  track: number;
+  pcm: Buffer;
+  seconds: number;
+};
+
+/**
+ * Extract pure single-speaker PCM per diarizer track from one closed segment (`pcm`),
+ * dropping silence and multi-track overlap frames.
+ *
+ * Called at `speech_end`: Silero's 600 ms hangover outlasts Nemotron's ~320 ms lag, so
+ * `timeline` already holds decided 10 ms frame masks for the segment's speech.
+ */
+export function sliceSingleTrackPcm(input: {
+  pcm: Buffer;
+  timeline: TrackTimeline;
+  offsetS: number;
+}): Map<number, SegmentTrackSlice> {
+  const out = new Map<number, SegmentTrackSlice>();
+  const totalSamples = Math.floor(input.pcm.length / 2);
+  const segFrames = Math.floor(totalSamples / SAMPLES_PER_FRAME);
+  const decided = input.timeline.decidedFrames();
+  if (segFrames <= 0 || decided <= 0) return out;
+
+  const baseFrame = Math.max(0, Math.round(input.offsetS / DIAR_FRAME_S));
+  const chunks = new Map<number, { parts: Buffer[]; frames: number }>();
+
+  let runTrack: number | null = null;
+  let runStart = 0;
+
+  const flush = (endSegFrame: number): void => {
+    if (runTrack === null || endSegFrame <= runStart) return;
+    const part = input.pcm.subarray(
+      runStart * SAMPLES_PER_FRAME * 2,
+      endSegFrame * SAMPLES_PER_FRAME * 2
+    );
+    let entry = chunks.get(runTrack);
+    if (!entry) {
+      entry = { parts: [], frames: 0 };
+      chunks.set(runTrack, entry);
+    }
+    entry.parts.push(part);
+    entry.frames += endSegFrame - runStart;
+  };
+
+  for (let i = 0; i < segFrames; i += 1) {
+    const timelineFrame = baseFrame + i;
+    const mask = timelineFrame < decided ? input.timeline.maskAt(timelineFrame) : 0;
+    const track = singleTrack(mask);
+    if (track === runTrack) continue;
+    flush(i);
+    runTrack = track;
+    runStart = i;
+  }
+  flush(segFrames);
+
+  for (const [track, { parts, frames }] of chunks) {
+    out.set(track, {
+      track,
+      pcm: parts.length === 1 ? parts[0]! : Buffer.concat(parts),
+      seconds: Number((frames * DIAR_FRAME_S).toFixed(2))
+    });
+  }
+  return out;
+}
+
 export function createTrackCutter(opts: { minCutS: number }): TrackCutter {
   const held: Buffer[] = [];
   /** Stream sample of the first held byte. */

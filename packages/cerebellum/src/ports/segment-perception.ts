@@ -35,7 +35,12 @@ import { assignWordsToTracks, type SpeakerRun } from "../diarize/word-assign";
 import type { DiarizerStream } from "../diarize/stream";
 import type { TrackTimeline } from "../diarize/timeline";
 import type { TrackBinder, UtteranceRequest, UtteranceScoring } from "../speaker/binder";
-import { createTrackCutter, type TrackAudit, type TrackCutter } from "../speaker/track-cuts";
+import {
+  createTrackCutter,
+  sliceSingleTrackPcm,
+  type TrackAudit,
+  type TrackCutter
+} from "../speaker/track-cuts";
 import type { RawTap } from "../capture/raw-tap";
 import { pcmToWav } from "../wav";
 import type { SpokenKind } from "../ports";
@@ -213,12 +218,23 @@ function resolveTracks(
   return out;
 }
 
+type SegmentScoring = {
+  /** True when per-track single-speaker slices were extracted from the diarizer timeline. */
+  perTrack: boolean;
+  /** Per-track clean single-speaker duration (seconds) and speculative embedding handle. */
+  byTrack: Map<number, { seconds: number; scoring: UtteranceScoring | null }>;
+  /** Whole-segment fallback embedding used only when no single-track slice was available at close. */
+  fallback: UtteranceScoring | null;
+};
+
 /**
- * Check every distinct speaker track against the room's owner template from the segment's own
- * embedding, started when the segment closed. A verified single-speaker segment is the owner
- * whatever its track is bound to; any other keeps its track's anonymous label. The binder decides
- * eligibility and logs every decision. Nothing waits here: an embedding still running leaves the
- * owner unverified.
+ * Check each distinct speaker track against the room's frozen owner template.
+ *
+ * When per-track single-speaker slices were extracted at `speech_end`, each track is verified
+ * independently on its own pure audio (so a multi-speaker segment still labels its owner track
+ * `V1`). Otherwise falls back to the whole-segment embedding (single-speaker segments only).
+ * Short or playback-overlapped utterances on an already-verified track inherit `V1` inside
+ * `verifyOwner`. Nothing waits here: an embedding still running leaves the owner unverified.
  */
 function verifyOwners(
   deps: SegmentPerceptionDeps,
@@ -226,18 +242,21 @@ function verifyOwners(
   tracks: SegmentTracks | null,
   input: { uttId: string; farEnd?: boolean },
   seconds: number,
-  scoring: UtteranceScoring | null
+  scoring: SegmentScoring
 ): void {
   if (!tracks?.verifyOwner) return;
   for (const resolved of speakers.values()) {
     try {
+      const usePerTrack = scoring.perTrack && resolved.track !== null;
+      const trackEntry = usePerTrack ? scoring.byTrack.get(resolved.track!) : undefined;
       const owner = tracks.verifyOwner({
         uttId: input.uttId,
         track: resolved.track,
-        seconds,
+        seconds: usePerTrack ? (trackEntry?.seconds ?? 0) : seconds,
         speakers: speakers.size,
+        ...(usePerTrack ? { perTrack: true } : {}),
         farEnd: Boolean(input.farEnd),
-        scoring
+        scoring: usePerTrack ? (trackEntry?.scoring ?? null) : scoring.fallback
       });
       if (owner) Object.assign(resolved, { label: owner, speaker: owner, status: "owner" });
     } catch (error) {
@@ -305,12 +324,36 @@ export async function processSegment(
   const wav = pcmToWav(input.pcm, CAPTURE_RATE);
   const audioSeconds = input.pcm.length / 2 / CAPTURE_RATE;
   /**
-   * The segment's embedding starts now, beside the voiced-run measures and the ear, so the owner
-   * check adds no wait to the rows. A segment dropped below abandons it.
+   * Speculative owner embeddings start now, beside the voiced-run measures and the ear, so owner
+   * verification adds no wait to the rows. Whenever the diarizer timeline already covers the
+   * segment, each track is scored independently on its own non-overlapping single-speaker PCM
+   * slice; otherwise falls back to the whole segment (single-speaker segments only). A segment
+   * dropped below abandons any in-flight embeddings.
    */
-  let scoring: UtteranceScoring | null = null;
+  const scoring: SegmentScoring = { perTrack: false, byTrack: new Map(), fallback: null };
   try {
-    scoring = input.tracks?.score?.(input.pcm, audioSeconds, Boolean(input.farEnd)) ?? null;
+    const scoreFn = input.tracks?.score;
+    if (scoreFn) {
+      const tracks = input.tracks!;
+      const origin = tracks.originSample;
+      const startSample = input.startSample;
+      if (origin !== null && startSample !== undefined) {
+        const offsetS = (startSample - origin) / CAPTURE_RATE;
+        const slices = sliceSingleTrackPcm({ pcm: input.pcm, timeline: tracks.timeline, offsetS });
+        if (slices.size > 0) {
+          scoring.perTrack = true;
+          for (const [track, slice] of slices) {
+            scoring.byTrack.set(track, {
+              seconds: slice.seconds,
+              scoring: scoreFn(slice.pcm, slice.seconds, Boolean(input.farEnd))
+            });
+          }
+        }
+      }
+      if (!scoring.perTrack) {
+        scoring.fallback = scoreFn(input.pcm, audioSeconds, Boolean(input.farEnd));
+      }
+    }
   } catch (error) {
     deps.onLog?.("speaker utterance scoring failed", { uttId: input.uttId, error: String(error) });
   }
@@ -359,7 +402,7 @@ async function hearAndAdmit(
   m: {
     wav: Buffer;
     audioSeconds: number;
-    scoring: UtteranceScoring | null;
+    scoring: SegmentScoring;
     voicedRun: Promise<VoicedRun> | null;
     externalRun: Promise<number | null>;
   }

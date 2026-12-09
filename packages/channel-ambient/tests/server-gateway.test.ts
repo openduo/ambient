@@ -273,16 +273,16 @@ describe("a room with a tenant", () => {
 });
 
 describe("a room in mouth mode", () => {
-  it("names the switch on its ready line; a room without it logs as before", async () => {
+  it("defaults to mouth: cerebellum and lets a room opt out with mouth: channel", async () => {
     const { log } = await import("../src/log");
     const info = vi.spyOn(log, "info");
     try {
       makeGateway(["office", "study"], {
         [path.join("var", "channels", "ambient-study", "descriptor.md")]:
-          "---\nmouth: cerebellum\ndisplay_name: S\n---\n"
+          "---\nmouth: channel\ndisplay_name: S\n---\n"
       });
       const ready = info.mock.calls.filter((c) => c[1] === "room ready").map((c) => c[2]);
-      expect(ready).toEqual([{ room: "office" }, { room: "study", mouth: "cerebellum" }]);
+      expect(ready).toEqual([{ room: "office", mouth: "cerebellum" }, { room: "study" }]);
     } finally {
       info.mockRestore();
     }

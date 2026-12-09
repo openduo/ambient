@@ -2592,6 +2592,7 @@ describe("the owner label comes only from the segment's own audio", () => {
         track: 0,
         seconds: SEG_SECONDS,
         speakers: 1,
+        perTrack: true,
         farEnd: false,
         scoring: SCORING
       }
@@ -2836,7 +2837,11 @@ describe("the owner label comes only from the segment's own audio", () => {
       speaker: null,
       spk_status: "unbound"
     });
-    expect(logs).toEqual(["speaker owner check:true", "speaker owner check:false"]);
+    expect(logs).toEqual([
+      "speaker owner check:true",
+      "speaker track owner revoked, segment below guard:undefined",
+      "speaker owner check:false"
+    ]);
     expect(binder.voiceOf(0)).toBeNull();
   });
 
@@ -2885,5 +2890,106 @@ describe("the owner label comes only from the segment's own audio", () => {
       "speaker owner check:false",
       "speaker owner check:false"
     ]);
+  });
+
+  it("multi-speaker segment verifies each track on its own slice, and a short follow-up on the verified track inherits V1", async () => {
+    const logs: string[] = [];
+    const embeddedSeconds: number[] = [];
+    const vectors: number[][] = [
+      [0, 0, 1], // guest bind cut on track 1
+      [1, 0, 0], // track 0 slice in 2-speaker segment -> owner
+      NOT_OWNER // track 1 slice in 2-speaker segment -> not owner
+    ];
+    const binder = createTrackBinder({
+      library: guestLibrary(),
+      embed: async (pcm) => {
+        embeddedSeconds.push(pcm.length / 2 / CAPTURE_RATE);
+        const v = vectors.shift();
+        if (!v) throw new Error("no vector scripted");
+        return v;
+      },
+      streamKey: "s1",
+      owner: TEMPLATE,
+      ownerPoint: { ...POINT, conditions: [...POINT.conditions] },
+      onLog: (message, detail) =>
+        logs.push(`${message}:${String(detail?.reason ?? detail?.owner ?? detail?.voice)}`)
+    });
+    binder.add([
+      {
+        track: 1,
+        pcm: Buffer.alloc(2),
+        startS: 0,
+        endS: SPEAKER_BIND_AFTER_S,
+        seconds: SPEAKER_BIND_AFTER_S
+      }
+    ]);
+    await binder.idle();
+    expect(binder.voiceOf(1)).toBe("V2");
+
+    // 5s segment: track 0 speaks 0..2.5s, track 1 speaks 2.5..5.0s.
+    const twoTracks: SegmentTracks = {
+      ...tracksOf(
+        [
+          { speaker: 0, start: 0, end: 2.5 },
+          { speaker: 1, start: 2.5, end: 5.0 }
+        ],
+        {},
+        5.0
+      ),
+      ...binder
+    };
+    const d1 = makeDeps({
+      transcribe: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return heardOf([
+          { t0: 0.2, t1: 2.2, text: "帮我查电话" },
+          { t0: 2.7, t1: 4.7, text: "好的收到" }
+        ]);
+      }
+    });
+    const c1 = makeCtx();
+    d1.deps.judge.open(c1.ctx.events, IDLE_SIGNALS);
+    await processSegment(d1.deps, () => c1.ctx, {
+      ...SEG,
+      uttId: "u-multi",
+      pcm: Buffer.alloc(5 * CAPTURE_RATE * 2),
+      startSample: 0,
+      tracks: twoTracks
+    });
+
+    expect(d1.submitted.map((s) => ({ speaker: s.row.speaker, status: s.row.spk_status }))).toEqual(
+      [
+        { speaker: "V1", status: "owner" },
+        { speaker: "V2", status: "bound" }
+      ]
+    );
+    // Both clean 2.5s single-track slices were embedded independently (plus the initial bind cut).
+    expect(embeddedSeconds.slice(1)).toEqual([2.5, 2.5]);
+
+    // Follow-up 1.0s short utterance on verified track 0 inherits V1 without re-embedding.
+    const shortTracks: SegmentTracks = {
+      ...tracksOf([{ speaker: 0, start: 6.0, end: 7.0 }], {}, 7.0),
+      ...binder
+    };
+    const d2 = makeDeps({
+      transcribe: async () => heardOf([{ t0: 0.1, t1: 0.8, text: "嗯" }])
+    });
+    const c2 = makeCtx();
+    d2.deps.judge.open(c2.ctx.events, IDLE_SIGNALS);
+    await processSegment(d2.deps, () => c2.ctx, {
+      ...SEG,
+      uttId: "u-short",
+      pcm: Buffer.alloc(1 * CAPTURE_RATE * 2),
+      startSample: 6 * CAPTURE_RATE,
+      tracks: shortTracks
+    });
+
+    expect(d2.submitted[0]?.row).toMatchObject({
+      text: "V1: 嗯",
+      speaker: "V1",
+      spk_status: "owner"
+    });
+    expect(embeddedSeconds).toHaveLength(3);
+    expect(logs).toContain("speaker owner inherited:short");
   });
 });
